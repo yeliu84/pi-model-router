@@ -2,6 +2,25 @@
 
 All notable changes to `@yeliu84/pi-model-router` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Recorded native and chat-LLM classifier token usage and cost via Pi `1.8.0`'s `pi.appendUsage()` (`kind: "router-classifier"`), keeping Pi's footer totals and `/session` per-model breakdown in sync while preventing double-counting in `maxSessionBudget`.
+
+### Changed
+
+- Updated peer-tested Pi packages to `1.8.0` and `oxfmt` to `^0.81.0`, adopted `ClassifierOptions.sessionId` across native decision providers (including Pi `1.8.0`'s OpenCode Zen/Go and Baseten vision-capable decision models), and preferred vision-capable cross-provider fallbacks for `"classifierModel": "auto"` when images are attached.
+- Lazily evaluated transcript heuristics in `decideRouting` so pinned turns, custom rules, and early keyword matches skip unnecessary conversation scans.
+
+### Fixed
+
+- Counted billed classifier attempts even when classification errors fall back to heuristics or chat-LLM responses fail to parse, immediately enforced `maxSessionBudget` if classifier spend crosses the threshold on the same turn, and guarded mid-stream chat-LLM classifier aborts.
+- Synced trailing branch `UsageEntry` records (e.g., Pi `1.8.0` subagent `pi.appendUsage()` and `cache_warm` entries) on continuations and before `router-state` snapshots/model switches so out-of-turn usage enforces `maxSessionBudget`, is never buried behind snapshots, and never leaks non-router spend across switches.
+- Attributed freshly generated `/tree` `branch_summary` usage (including root-level summaries created before any prior `router-state` snapshot) strictly by whether the active model was a router profile, and guarded usage cost totals against non-finite values.
+- Kept just-failed models strictly behind cooled-down fallbacks during non-recovery retries, reported accurate intra-tier vision fallback reasoning, and isolated fallback model `resolveThinkingLevels` from the primary tier's thinking-level map.
+- Suppressed delayed `thinking_level_select` echoes across internal and external model switches, fixed `/router thinking` tier-scoped completions and `auto` default reset sync, guarded `/router <profile>` notifications on switch failure, and returned usage errors for invalid `/router widget` / `/router debug` modes.
+
 ## [0.5.8] - 2026-11-27
 
 ### Added

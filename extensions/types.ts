@@ -15,6 +15,7 @@ import type {
   ModelRoute,
   ModelRouteReason,
   ModelRouteRequest,
+  UsageRecord,
   VirtualModelDefinition,
 } from '@earendil-works/pi-coding-agent';
 
@@ -26,6 +27,7 @@ export type {
   ModelRoute,
   ModelRouteReason,
   ModelRouteRequest,
+  UsageRecord,
 };
 
 export type RouterTier = 'high' | 'medium' | 'low';
@@ -77,6 +79,7 @@ export interface ClassifierCallOptions {
   signal?: AbortSignal;
   sessionId?: string;
   userMessage?: Message;
+  onUsage?: (record: UsageRecord) => void;
 }
 
 export interface ModelCooldownEntry {
@@ -189,6 +192,7 @@ export interface RouterExtensionAPI<
   setModel: ExtensionAPI['setModel'];
   setThinkingLevel: ExtensionAPI['setThinkingLevel'];
   appendEntry: ExtensionAPI['appendEntry'];
+  appendUsage?: ExtensionAPI['appendUsage'];
   on(
     event:
       | 'session_start'

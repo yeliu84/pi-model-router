@@ -13,75 +13,65 @@ import type {
   ModelCooldownEntry,
 } from './types';
 
+const createDecision = (
+  overrides: Partial<RoutingDecision> = {},
+): RoutingDecision => ({
+  profile: 'balanced',
+  tier: 'medium',
+  phase: 'implementation',
+  targetProvider: 'openai',
+  targetModelId: 'gpt-4o-mini',
+  targetLabel: 'openai/gpt-4o-mini',
+  reasoning: 'implementation work',
+  thinking: 'medium',
+  timestamp: Date.now(),
+  ...overrides,
+});
+
 describe('ui.ts', () => {
-  describe('formatDecision', () => {
-    it('should format routing decision correctly', () => {
-      const decision: RoutingDecision = {
-        profile: 'balanced',
-        tier: 'high',
-        phase: 'planning',
-        targetProvider: 'google',
-        targetModelId: 'gemini-2.5-pro',
-        targetLabel: 'google/gemini-2.5-pro',
-        reasoning: 'Exploratory prompts',
-        thinking: 'high',
-        timestamp: Date.now(),
-      };
-      const formatted = formatDecision(decision);
-      expect(formatted).toBe(
-        'balanced: high -> google/gemini-2.5-pro [high] (Exploratory prompts)',
-      );
-    });
-  });
+  it('should format decision, pins, thinking overrides, and model refs', () => {
+    expect(
+      formatDecision(
+        createDecision({
+          tier: 'high',
+          phase: 'planning',
+          targetProvider: 'google',
+          targetModelId: 'gemini-2.5-pro',
+          targetLabel: 'google/gemini-2.5-pro',
+          reasoning: 'Exploratory prompts',
+          thinking: 'high',
+        }),
+      ),
+    ).toBe(
+      'balanced: high -> google/gemini-2.5-pro [high] (Exploratory prompts)',
+    );
 
-  describe('formatPinSummary', () => {
-    it('should format pin configurations sorted alphabetically', () => {
-      const pins = {
-        cheap: 'low' as const,
-        balanced: 'medium' as const,
-      };
-      expect(formatPinSummary(pins)).toBe('balanced:medium, cheap:low');
-    });
+    expect(formatPinSummary({ cheap: 'low', balanced: 'medium' })).toBe(
+      'balanced:medium, cheap:low',
+    );
+    expect(formatPinSummary({})).toBe('none');
 
-    it('should return none if empty', () => {
-      expect(formatPinSummary({})).toBe('none');
-    });
-  });
+    expect(
+      formatThinkingSummary({
+        balanced: { high: 'xhigh', medium: 'low' },
+        cheap: { low: 'off' },
+      }),
+    ).toBe('balanced(high:xhigh,medium:low), cheap(low:off)');
+    expect(formatThinkingSummary({})).toBe('none');
 
-  describe('formatThinkingSummary', () => {
-    it('should format thinking configurations sorted alphabetically', () => {
-      const thinking = {
-        balanced: { high: 'xhigh' as const, medium: 'low' as const },
-        cheap: { low: 'off' as const },
-      };
-      expect(formatThinkingSummary(thinking)).toBe(
-        'balanced(high:xhigh,medium:low), cheap(low:off)',
-      );
-    });
-
-    it('should return none if empty', () => {
-      expect(formatThinkingSummary({})).toBe('none');
-    });
-  });
-
-  describe('formatModelRef', () => {
-    it('should return model name or none', () => {
-      expect(formatModelRef('openai/gpt-4o')).toBe('openai/gpt-4o');
-      expect(formatModelRef(undefined)).toBe('none');
-    });
+    expect(formatModelRef('openai/gpt-4o')).toBe('openai/gpt-4o');
+    expect(formatModelRef(undefined)).toBe('none');
   });
 
   describe('updateStatus', () => {
-    const mockTheme = {
-      fg: (color: string, text: string) => `[${color}]${text}[/${color}]`,
-    };
-
     const buildMockCtx = () => ({
       ui: {
         setStatus: vi.fn<(key: string, text: string | undefined) => void>(),
         setWidget:
           vi.fn<(key: string, content: string[] | undefined) => void>(),
-        theme: mockTheme,
+        theme: {
+          fg: (color: string, text: string) => `[${color}]${text}[/${color}]`,
+        },
       },
     });
 
@@ -90,7 +80,7 @@ describe('ui.ts', () => {
       profiles: {},
     };
 
-    it('should remove status if disabled', () => {
+    it('should clear status and widget when disabled', () => {
       const ctx = buildMockCtx();
       updateStatus(
         ctx,
@@ -109,7 +99,7 @@ describe('ui.ts', () => {
       expect(ctx.ui.setWidget).toHaveBeenCalledWith('router', undefined);
     });
 
-    it('should update status to waiting if router is enabled but no last decision matches', () => {
+    it('should show waiting status when enabled without a matching decision', () => {
       const ctx = buildMockCtx();
       updateStatus(
         ctx,
@@ -123,51 +113,56 @@ describe('ui.ts', () => {
         false,
         mockConfig,
       );
-
-      expect(ctx.ui.setStatus).toHaveBeenCalledWith(
+      expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
         'router',
         '🚥 router:balanced -> waiting',
       );
-    });
-
-    it('should display last routed decision information when active profile matches', () => {
-      const ctx = buildMockCtx();
-      const decision: RoutingDecision = {
-        profile: 'balanced',
-        tier: 'high',
-        phase: 'planning',
-        targetProvider: 'google',
-        targetModelId: 'gemini-2.5-pro',
-        targetLabel: 'google/gemini-2.5-pro',
-        reasoning: 'planning keywords',
-        thinking: 'high',
-        timestamp: Date.now(),
-      };
 
       updateStatus(
         ctx,
         true,
         'balanced',
-        { balanced: 'high' },
+        {},
+        {},
+        createDecision({ profile: 'other-profile' }),
+        undefined,
+        0,
+        false,
+        mockConfig,
+      );
+      expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(
+        'router',
+        '🚥 router:balanced -> waiting',
+      );
+    });
+
+    it('should render status and widget lines for active decisions, pins, fallback, and budget formatting', () => {
+      const ctx = buildMockCtx();
+      updateStatus(
+        ctx,
+        true,
+        'balanced',
+        { balanced: 'high', cheap: 'low' },
         { balanced: { high: 'xhigh' } },
-        decision,
+        createDecision({
+          tier: 'high',
+          phase: 'planning',
+          targetProvider: 'google',
+          targetModelId: 'gemini-2.5-pro',
+          targetLabel: 'google/gemini-2.5-pro',
+          thinking: 'high',
+        }),
         undefined,
         0.005,
         true,
         mockConfig,
       );
 
-      // Check Status
       expect(ctx.ui.setStatus).toHaveBeenCalledWith(
         'router',
         '🚥 router:balanced [pin:high] -> high -> google/gemini-2.5-pro (xhigh)',
       );
-
-      // Check Widget Lines
-      expect(ctx.ui.setWidget).toHaveBeenCalled();
-      const widgetCalls = vi.mocked(ctx.ui.setWidget).mock.calls[0];
-      expect(widgetCalls[0]).toBe('router');
-      const widgetLines = widgetCalls[1];
+      const widgetLines = vi.mocked(ctx.ui.setWidget).mock.calls[0][1];
       expect(widgetLines).toContain('[dim]Router: enabled[/dim]');
       expect(widgetLines).toContain('[dim]Profile: balanced (active)[/dim]');
       expect(widgetLines).toContain('[dim]Pin: high[/dim]');
@@ -176,12 +171,14 @@ describe('ui.ts', () => {
         '[dim]Route: high -> google/gemini-2.5-pro (xhigh)[/dim]',
       );
       expect(widgetLines).toContain('[dim]Phase: planning[/dim]');
-    });
+      expect(widgetLines).toContain(
+        '[dim]Pins: balanced:high, cheap:low[/dim]',
+      );
 
-    it('should display fallback model when router is disabled and lastNonRouterModel is set', () => {
-      const ctx = buildMockCtx();
+      // Disabled widget shows lastNonRouterModel as Fallback
+      const disabledCtx = buildMockCtx();
       updateStatus(
-        ctx,
+        disabledCtx,
         false,
         'balanced',
         {},
@@ -192,158 +189,36 @@ describe('ui.ts', () => {
         true,
         mockConfig,
       );
-
-      // Status should be cleared since router is not active
-      expect(ctx.ui.setStatus).toHaveBeenCalledWith('router', undefined);
-
-      // Widget should show fallback model
-      const widgetCalls = vi.mocked(ctx.ui.setWidget).mock.calls[0];
-      const widgetLines = widgetCalls[1];
-      expect(widgetLines).toContain('[dim]Router: disabled[/dim]');
-      expect(widgetLines).toContain(
+      expect(disabledCtx.ui.setStatus).toHaveBeenCalledWith(
+        'router',
+        undefined,
+      );
+      const disabledLines = vi.mocked(disabledCtx.ui.setWidget).mock
+        .calls[0][1];
+      expect(disabledLines).toContain('[dim]Router: disabled[/dim]');
+      expect(disabledLines).toContain(
         '[dim]Fallback: anthropic/claude-3.5-sonnet[/dim]',
       );
-    });
 
-    it('should show pins line when multiple profiles have pins', () => {
-      const ctx = buildMockCtx();
-      const decision: RoutingDecision = {
-        profile: 'balanced',
-        tier: 'medium',
-        phase: 'implementation',
-        targetProvider: 'openai',
-        targetModelId: 'gpt-4o-mini',
-        targetLabel: 'openai/gpt-4o-mini',
-        reasoning: 'implementation work',
-        thinking: 'medium',
-        timestamp: Date.now(),
-      };
-
-      updateStatus(
-        ctx,
-        true,
-        'balanced',
-        { balanced: 'medium', cheap: 'low' },
-        {},
-        decision,
-        undefined,
-        0,
-        true,
-        mockConfig,
-      );
-
-      const widgetCalls = vi.mocked(ctx.ui.setWidget).mock.calls[0];
-      const widgetLines = widgetCalls[1];
-      expect(widgetLines).toContain(
-        '[dim]Pins: balanced:medium, cheap:low[/dim]',
-      );
-    });
-
-    it('should show waiting when active profile does not match lastDecision profile', () => {
-      const ctx = buildMockCtx();
-      const decision: RoutingDecision = {
-        profile: 'other-profile',
-        tier: 'high',
-        phase: 'planning',
-        targetProvider: 'google',
-        targetModelId: 'gemini-2.5-pro',
-        targetLabel: 'google/gemini-2.5-pro',
-        reasoning: 'planning keywords',
-        thinking: 'high',
-        timestamp: Date.now(),
-      };
-
-      updateStatus(
-        ctx,
-        true,
-        'balanced',
-        {},
-        {},
-        decision,
-        undefined,
-        0,
-        false,
-        mockConfig,
-      );
-
-      expect(ctx.ui.setStatus).toHaveBeenCalledWith(
-        'router',
-        '🚥 router:balanced -> waiting',
-      );
-    });
-
-    it('should omit budget denominator from widget when maxSessionBudget is undefined', () => {
-      const ctx = buildMockCtx();
-      const noBudgetConfig: RouterConfig = {
-        profiles: {},
-      };
-      const decision: RoutingDecision = {
-        profile: 'balanced',
-        tier: 'medium',
-        phase: 'implementation',
-        targetProvider: 'google',
-        targetModelId: 'gemini-2.5-flash',
-        targetLabel: 'google/gemini-2.5-flash',
-        reasoning: 'test',
-        thinking: 'medium',
-        timestamp: Date.now(),
-      };
-
-      updateStatus(
-        ctx,
-        true,
-        'balanced',
-        {},
-        {},
-        decision,
-        undefined,
-        0.5,
-        true,
-        noBudgetConfig,
-      );
-
-      const widgetLines = vi.mocked(ctx.ui.setWidget).mock.calls[0][1];
-      expect(widgetLines).toBeDefined();
-      const costLine = widgetLines!.find((l) => l.includes('Cost'));
-      expect(costLine).toBe('[dim]Cost: $0.5000[/dim]');
-    });
-
-    it('should omit budget denominator when maxSessionBudget is 0 (falsy)', () => {
-      const ctx = buildMockCtx();
-      const zeroBudgetConfig: RouterConfig = {
-        maxSessionBudget: 0,
-        profiles: {},
-      };
-      const decision: RoutingDecision = {
-        profile: 'balanced',
-        tier: 'medium',
-        phase: 'implementation',
-        targetProvider: 'google',
-        targetModelId: 'gemini-2.5-flash',
-        targetLabel: 'google/gemini-2.5-flash',
-        reasoning: 'test',
-        thinking: 'medium',
-        timestamp: Date.now(),
-      };
-
-      updateStatus(
-        ctx,
-        true,
-        'balanced',
-        {},
-        {},
-        decision,
-        undefined,
-        0,
-        true,
-        zeroBudgetConfig,
-      );
-
-      const widgetLines = vi.mocked(ctx.ui.setWidget).mock.calls[0][1];
-      expect(widgetLines).toBeDefined();
-      const costLine = widgetLines!.find((l) => l.includes('Cost'));
-      // maxSessionBudget=0 is falsy, so no denominator is shown
-      expect(costLine).toBe('[dim]Cost: $0.0000[/dim]');
+      // Budget denominator omitted when maxSessionBudget is undefined or 0
+      for (const maxSessionBudget of [undefined, 0]) {
+        const budgetCtx = buildMockCtx();
+        updateStatus(
+          budgetCtx,
+          true,
+          'balanced',
+          {},
+          {},
+          createDecision(),
+          undefined,
+          0.5,
+          true,
+          { maxSessionBudget, profiles: {} },
+        );
+        expect(vi.mocked(budgetCtx.ui.setWidget).mock.calls[0][1]).toContain(
+          '[dim]Cost: $0.5000[/dim]',
+        );
+      }
     });
 
     it('should format active cooldowns in widget and ignore expired entries', () => {

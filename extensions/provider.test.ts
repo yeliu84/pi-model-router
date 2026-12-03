@@ -9,16 +9,27 @@ import {
   type RouterProviderState,
   type RouterProviderActions,
 } from './provider';
-import type { Api, AssistantMessage, Model } from '@earendil-works/pi-ai';
+import type {
+  Api,
+  AssistantMessage,
+  ClassifierApi,
+  ClassifierModel,
+  ClassifierResult,
+  Model,
+  Usage,
+  UserMessage,
+} from '@earendil-works/pi-ai';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
 import type {
   RouterConfig,
   RouterModelRegistry,
   RouterVirtualModelDefinition,
+  RoutingDecision,
   VirtualRouterState,
   ModelRouteRequest,
   ModelCooldownEntry,
   CustomSessionEntry,
+  UsageRecord,
 } from './types';
 
 const createTestModel = (overrides: Partial<Model<Api>> = {}): Model<Api> => ({
@@ -35,28 +46,124 @@ const createTestModel = (overrides: Partial<Model<Api>> = {}): Model<Api> => ({
   ...overrides,
 });
 
+const createUsage = (totalCost = 0, input = 0, output = 0): Usage => ({
+  input,
+  output,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: input + output,
+  cost: {
+    input: totalCost,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: totalCost,
+  },
+});
+
+const createUserMsg = (content: UserMessage['content']): UserMessage => ({
+  role: 'user',
+  content,
+  timestamp: Date.now(),
+});
+
 const createAssistantMsg = (text: string, totalCost = 0): AssistantMessage => ({
   role: 'assistant',
   content: [{ type: 'text', text }],
   api: 'openai-completions',
   provider: 'openai',
   model: 'gpt-4o',
-  usage: {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    cost: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      total: totalCost,
-    },
-  },
+  usage: createUsage(totalCost),
   stopReason: 'stop',
   timestamp: Date.now(),
+});
+
+const createDecision = (
+  overrides: Partial<RoutingDecision> = {},
+): RoutingDecision => ({
+  profile: 'balanced',
+  tier: 'high',
+  phase: 'planning',
+  targetProvider: 'openai',
+  targetModelId: 'gpt-4o',
+  targetLabel: 'openai/gpt-4o',
+  thinking: 'high',
+  reasoning: 'Initial planning decision',
+  timestamp: Date.now(),
+  ...overrides,
+});
+
+const createMediumDecision = (
+  overrides: Partial<RoutingDecision> = {},
+): RoutingDecision =>
+  createDecision({
+    tier: 'medium',
+    phase: 'implementation',
+    targetProvider: 'openai',
+    targetModelId: 'gpt-4o-mini',
+    targetLabel: 'openai/gpt-4o-mini',
+    thinking: 'medium',
+    reasoning: 'Pinned medium',
+    ...overrides,
+  });
+
+const createFailedAttempt = (
+  provider: string,
+  id: string,
+  errorMessage: string,
+  modelOverrides: Partial<Model<Api>> = {},
+) => ({
+  model: createTestModel({ provider, id, ...modelOverrides }),
+  thinkingLevel: 'medium' as ThinkingLevel,
+  message: {
+    ...createAssistantMsg('', 0),
+    provider,
+    model: id,
+    stopReason: 'error' as const,
+    errorMessage,
+  },
+});
+
+const createNativeClassifier = (
+  overrides: Partial<ClassifierModel<ClassifierApi>> = {},
+): ClassifierModel<ClassifierApi> => ({
+  type: 'classifier',
+  id: 'jev-latest',
+  name: 'Jev Latest',
+  api: 'typesafe-system-one',
+  provider: 'typesafe',
+  baseUrl: 'https://api.typesafe.ai',
+  input: ['text'],
+  contextWindow: 32000,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  ...overrides,
+});
+
+const createClassifyResult = (
+  choice: 'high' | 'medium' | 'low' | null,
+  overrides: Partial<ClassifierResult> = {},
+): ClassifierResult => ({
+  api: 'typesafe-system-one',
+  provider: 'typesafe',
+  model: 'jev-latest',
+  stopReason: choice ? 'stop' : 'error',
+  timestamp: Date.now(),
+  answers: choice
+    ? {
+        tier: {
+          type: 'choice',
+          choice,
+          probabilities:
+            choice === 'high'
+              ? { high: 0.9, medium: 0.08, low: 0.02 }
+              : choice === 'low'
+                ? { high: 0.05, medium: 0.05, low: 0.9 }
+                : { high: 0.1, medium: 0.8, low: 0.1 },
+          confidence: 0.85,
+        },
+      }
+    : {},
+  ...overrides,
 });
 
 interface TestExtensionContext {
@@ -179,29 +286,32 @@ describe('provider.ts (virtual models)', () => {
     }),
     thinkingLevel: 'medium',
     reason: 'user',
-    messages: [{ role: 'user', content: 'hello', timestamp: Date.now() }],
+    messages: [createUserMsg('hello')],
     ...overrides,
   });
 
+  const registerBalancedVm = () => {
+    registerRouterProvider(mockPi, mockState, mockActions);
+    return registeredVirtualModels.get('router/balanced')!;
+  };
+
   describe('registerRouterProvider', () => {
     it('should register each profile as a virtual model under router provider', () => {
-      registerRouterProvider(mockPi, mockState, mockActions);
+      const vm = registerBalancedVm();
 
-      const vm = registeredVirtualModels.get('router/balanced');
       expect(vm).toBeDefined();
-      expect(vm!.provider).toBe('router');
-      expect(vm!.id).toBe('balanced');
-      expect(vm!.name).toBe('Router balanced');
-      expect(vm!.thinkingLevels).toEqual(['off', 'low', 'medium', 'high']);
+      expect(vm.provider).toBe('router');
+      expect(vm.id).toBe('balanced');
+      expect(vm.name).toBe('Router balanced');
+      expect(vm.thinkingLevels).toEqual(['off', 'low', 'medium', 'high']);
     });
 
     it('should register configured thinkingLevels on initial load before currentModelRegistry is bound', () => {
       mockState.currentModelRegistry = undefined;
-      registerRouterProvider(mockPi, mockState, mockActions);
+      const vm = registerBalancedVm();
 
-      const vm = registeredVirtualModels.get('router/balanced');
       expect(vm).toBeDefined();
-      expect(vm!.thinkingLevels).toEqual(['off', 'low', 'medium', 'high']);
+      expect(vm.thinkingLevels).toEqual(['off', 'low', 'medium', 'high']);
     });
 
     it('should unregister removed profiles when config is reloaded', () => {
@@ -212,7 +322,6 @@ describe('provider.ts (virtual models)', () => {
       expect(registeredVirtualModels.has('router/balanced')).toBe(true);
       expect(registeredVirtualModels.has('router/cheap')).toBe(true);
 
-      // Remove cheap profile and re-register
       delete mockState.currentConfig.profiles.cheap;
       registerRouterProvider(mockPi, mockState, mockActions);
 
@@ -234,14 +343,8 @@ describe('provider.ts (virtual models)', () => {
       mockState.currentConfig = {
         profiles: {
           balanced: {
-            high: {
-              model: 'openai/gpt-6.2-astra',
-              thinking: 'high',
-            },
-            medium: {
-              model: 'openai/gpt-6.2-sol',
-              thinking: 'off',
-            },
+            high: { model: 'openai/gpt-6.2-astra', thinking: 'high' },
+            medium: { model: 'openai/gpt-6.2-sol', thinking: 'off' },
           },
         },
       };
@@ -259,18 +362,11 @@ describe('provider.ts (virtual models)', () => {
         modelRegistry: mockState.currentModelRegistry,
       };
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced');
-      expect(vm).toBeDefined();
-      expect(vm!.thinkingLevels).toEqual(['low', 'medium', 'high', 'xhigh']);
+      const vm = registerBalancedVm();
+      expect(vm.thinkingLevels).toEqual(['low', 'medium', 'high', 'xhigh']);
 
-      // Routing to a medium tier configured with 'off' (or overridden to 'off') clamps up to 'low'
-      const route = await vm!.route(
-        buildRequest({
-          messages: [
-            { role: 'user', content: 'fix this bug', timestamp: Date.now() },
-          ],
-        }),
+      const route = await vm.route(
+        buildRequest({ messages: [createUserMsg('fix this bug')] }),
         mockState.lastExtensionContext,
       );
       expect(route.model.id).toBe('gpt-6.2-sol');
@@ -302,22 +398,23 @@ describe('provider.ts (virtual models)', () => {
         hasConfiguredAuth: () => true,
       };
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      expect(
-        registeredVirtualModels.get('router/balanced')!.thinkingLevels,
-      ).toEqual(['off', 'low', 'medium', 'high', 'xhigh']);
+      expect(registerBalancedVm().thinkingLevels).toEqual([
+        'off',
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+      ]);
     });
 
     it('should route user requests and return physical model, clamped thinkingLevel, and branch state', async () => {
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
+      const vm = registerBalancedVm();
 
-      const prevAssistant = createAssistantMsg('Previous turn', 0.0025);
       const route = await vm.route(
         buildRequest({
           messages: [
-            prevAssistant,
-            { role: 'user', content: 'fix this bug', timestamp: Date.now() },
+            createAssistantMsg('Previous turn', 0.0025),
+            createUserMsg('fix this bug'),
           ],
         }),
         mockState.lastExtensionContext!,
@@ -335,15 +432,13 @@ describe('provider.ts (virtual models)', () => {
     });
 
     it('should route direct requests (e.g. compaction summaries) using active model without mutating session routing state', async () => {
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
+      const vm = registerBalancedVm();
 
       // 1. Without active decision: falls back to medium tier default
       const defaultRoute = await vm.route(
         buildRequest({ reason: 'direct' }),
         mockState.lastExtensionContext!,
       );
-
       expect(defaultRoute.model.provider).toBe('openai');
       expect(defaultRoute.model.id).toBe('gpt-4o-mini');
       expect(defaultRoute.state).toBeUndefined();
@@ -351,23 +446,13 @@ describe('provider.ts (virtual models)', () => {
       expect(mockActions.recordDebugDecision).not.toHaveBeenCalled();
 
       // 2. With active high-tier decision: reuses the active model to preserve prompt cache
-      mockState.lastDecision = {
-        profile: 'balanced',
-        tier: 'high',
-        phase: 'planning',
-        targetProvider: 'openai',
-        targetModelId: 'gpt-4o',
-        targetLabel: 'openai/gpt-4o',
-        thinking: 'high',
+      mockState.lastDecision = createDecision({
         reasoning: 'Active planning turn',
-        timestamp: Date.now(),
-      };
-
+      });
       const activeRoute = await vm.route(
         buildRequest({ reason: 'direct' }),
         mockState.lastExtensionContext!,
       );
-
       expect(activeRoute.model.provider).toBe('openai');
       expect(activeRoute.model.id).toBe('gpt-4o');
       expect(activeRoute.thinkingLevel).toBe('high');
@@ -375,30 +460,14 @@ describe('provider.ts (virtual models)', () => {
     });
 
     it('should preserve previous model on tool-result continuation across any provider', async () => {
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-
-      mockState.lastDecision = {
-        profile: 'balanced',
-        tier: 'high',
-        phase: 'planning',
-        targetProvider: 'openai',
-        targetModelId: 'gpt-4o',
-        targetLabel: 'openai/gpt-4o',
-        thinking: 'high',
-        reasoning: 'Initial planning decision',
-        timestamp: Date.now(),
-      };
+      const vm = registerBalancedVm();
+      mockState.lastDecision = createDecision();
 
       const route = await vm.route(
         buildRequest({
           reason: 'continuation',
           messages: [
-            {
-              role: 'user',
-              content: 'plan the architecture',
-              timestamp: Date.now(),
-            },
+            createUserMsg('plan the architecture'),
             {
               role: 'toolResult',
               toolCallId: 'c1',
@@ -421,42 +490,18 @@ describe('provider.ts (virtual models)', () => {
     });
 
     it('should advance to fallback model on retry when primary model failed', async () => {
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-
-      mockState.pinnedTierByProfile['balanced'] = 'medium';
-      mockState.lastDecision = {
-        profile: 'balanced',
-        tier: 'medium',
-        phase: 'implementation',
-        targetProvider: 'openai',
-        targetModelId: 'gpt-4o-mini',
-        targetLabel: 'openai/gpt-4o-mini',
-        thinking: 'medium',
-        reasoning: 'Pinned medium',
-        timestamp: Date.now(),
-      };
-
-      const failedModel = createTestModel({
-        provider: 'openai',
-        id: 'gpt-4o-mini',
-      });
-      const failedMessage: AssistantMessage = {
-        ...createAssistantMsg('', 0),
-        provider: 'openai',
-        model: 'gpt-4o-mini',
-        stopReason: 'error',
-        errorMessage: '429 Too Many Requests',
-      };
+      const vm = registerBalancedVm();
+      mockState.pinnedTierByProfile.balanced = 'medium';
+      mockState.lastDecision = createMediumDecision();
 
       const route = await vm.route(
         buildRequest({
           reason: 'retry',
-          failed: {
-            model: failedModel,
-            thinkingLevel: 'medium',
-            message: failedMessage,
-          },
+          failed: createFailedAttempt(
+            'openai',
+            'gpt-4o-mini',
+            '429 Too Many Requests',
+          ),
         }),
         mockState.lastExtensionContext!,
       );
@@ -473,9 +518,8 @@ describe('provider.ts (virtual models)', () => {
       mockState.currentModelRegistry!.hasConfiguredAuth = (model: Model<Api>) =>
         model.id !== 'gpt-4o-mini';
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-      mockState.pinnedTierByProfile['balanced'] = 'medium';
+      const vm = registerBalancedVm();
+      mockState.pinnedTierByProfile.balanced = 'medium';
 
       const route = await vm.route(
         buildRequest(),
@@ -491,35 +535,23 @@ describe('provider.ts (virtual models)', () => {
       mockState.currentModelRegistry!.find = (
         provider: string,
         modelId: string,
-      ) => {
-        if (modelId === 'gpt-4o') {
-          return createTestModel({
-            provider,
-            id: modelId,
-            input: ['text', 'image'],
-            reasoning: true,
-          });
-        }
-        return createTestModel({
+      ) =>
+        createTestModel({
           provider,
           id: modelId,
-          input: ['text'],
+          input: modelId === 'gpt-4o' ? ['text', 'image'] : ['text'],
           reasoning: true,
         });
-      };
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-      mockState.pinnedTierByProfile['balanced'] = 'medium';
+      const vm = registerBalancedVm();
+      mockState.pinnedTierByProfile.balanced = 'medium';
 
       const route = await vm.route(
         buildRequest({
           messages: [
-            {
-              role: 'user',
-              content: [{ type: 'image', mimeType: 'image/png', data: 'data' }],
-              timestamp: Date.now(),
-            },
+            createUserMsg([
+              { type: 'image', mimeType: 'image/png', data: 'data' },
+            ]),
           ],
         }),
         mockState.lastExtensionContext!,
@@ -536,8 +568,7 @@ describe('provider.ts (virtual models)', () => {
       mockState.currentModelRegistry = undefined;
       mockState.lastExtensionContext = {};
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
+      const vm = registerBalancedVm();
 
       await expect(
         vm.route(buildRequest(), mockState.lastExtensionContext),
@@ -546,16 +577,12 @@ describe('provider.ts (virtual models)', () => {
     });
 
     it('should throw when profile is unknown', async () => {
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
+      const vm = registerBalancedVm();
 
       await expect(
         vm.route(
           buildRequest({
-            model: createTestModel({
-              id: 'nonexistent',
-              provider: 'router',
-            }),
+            model: createTestModel({ id: 'nonexistent', provider: 'router' }),
           }),
           mockState.lastExtensionContext!,
         ),
@@ -566,16 +593,10 @@ describe('provider.ts (virtual models)', () => {
       mockState.currentModelRegistry!.find = (
         provider: string,
         modelId: string,
-      ) =>
-        createTestModel({
-          provider,
-          id: modelId,
-          reasoning: false,
-        });
+      ) => createTestModel({ provider, id: modelId, reasoning: false });
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-      mockState.pinnedTierByProfile['balanced'] = 'high';
+      const vm = registerBalancedVm();
+      mockState.pinnedTierByProfile.balanced = 'high';
 
       const route = await vm.route(
         buildRequest({ thinkingLevel: 'high' as ThinkingLevel }),
@@ -589,52 +610,14 @@ describe('provider.ts (virtual models)', () => {
       mockState.currentConfig.classifierModel = { model: 'auto' };
       mockState.currentModelRegistry!.getAvailableOfType = vi
         .fn()
-        .mockResolvedValue([
-          {
-            type: 'classifier',
-            id: 'jev-latest',
-            name: 'Jev Latest',
-            api: 'typesafe-system-one',
-            provider: 'typesafe',
-            baseUrl: 'https://api.typesafe.ai',
-            input: ['text'],
-            contextWindow: 32000,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          },
-        ]);
-      mockState.currentModelRegistry!.classify = vi.fn().mockResolvedValue({
-        api: 'typesafe-system-one',
-        provider: 'typesafe',
-        model: 'jev-latest',
-        stopReason: 'stop',
-        timestamp: Date.now(),
-        usage: {
-          input: 50,
-          output: 1,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 51,
-          cost: {
-            input: 0.0003,
-            output: 0,
-            cacheRead: 0,
-            cacheWrite: 0,
-            total: 0.0003,
-          },
-        },
-        answers: {
-          tier: {
-            type: 'choice',
-            choice: 'high',
-            probabilities: { high: 0.9, medium: 0.08, low: 0.02 },
-            confidence: 0.85,
-          },
-        },
-      });
+        .mockResolvedValue([createNativeClassifier()]);
+      mockState.currentModelRegistry!.classify = vi
+        .fn()
+        .mockResolvedValue(
+          createClassifyResult('high', { usage: createUsage(0.0003, 50, 1) }),
+        );
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-
+      const vm = registerBalancedVm();
       const route = await vm.route(
         buildRequest(),
         mockState.lastExtensionContext!,
@@ -650,28 +633,14 @@ describe('provider.ts (virtual models)', () => {
       mockState.currentConfig.maxSessionBudget = 0.01;
       mockState.accumulatedCost = 0.02;
 
-      const branchDecision = {
-        profile: 'balanced',
-        tier: 'high' as const,
-        phase: 'planning' as const,
-        targetProvider: 'openai',
-        targetModelId: 'gpt-4o',
-        targetLabel: 'openai/gpt-4o',
-        thinking: 'high' as ThinkingLevel,
-        reasoning: 'Planning turn',
-        timestamp: Date.now(),
-      };
-
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-
+      const vm = registerBalancedVm();
       const route = await vm.route(
         buildRequest({
           reason: 'continuation',
           state: {
             phase: 'planning',
             tier: 'high',
-            lastDecision: branchDecision,
+            lastDecision: createDecision({ reasoning: 'Planning turn' }),
           },
         }),
         mockState.lastExtensionContext!,
@@ -683,19 +652,19 @@ describe('provider.ts (virtual models)', () => {
     });
 
     it('should infer previous decision from request.previous when branch state is absent', async () => {
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-
-      const prevModel = createTestModel({
-        provider: 'openai',
-        id: 'gpt-4o',
-        reasoning: true,
-      });
+      const vm = registerBalancedVm();
 
       const directRoute = await vm.route(
         buildRequest({
           reason: 'direct',
-          previous: { model: prevModel, thinkingLevel: 'high' },
+          previous: {
+            model: createTestModel({
+              provider: 'openai',
+              id: 'gpt-4o',
+              reasoning: true,
+            }),
+            thinkingLevel: 'high',
+          },
         }),
         mockState.lastExtensionContext!,
       );
@@ -709,56 +678,38 @@ describe('provider.ts (virtual models)', () => {
         'google/gemini-1.5-flash',
         'openai/gpt-4o-fallback-2',
       ];
+      const vm = registerBalancedVm();
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-
-      // Turn 1 initial user request -> primary model (openai/gpt-4o-mini)
       const initialRoute = await vm.route(
-        buildRequest({
-          messages: [
-            { role: 'user', content: 'fix this bug', timestamp: Date.now() },
-          ],
-        }),
+        buildRequest({ messages: [createUserMsg('fix this bug')] }),
         mockState.lastExtensionContext!,
       );
       expect(initialRoute.model.id).toBe('gpt-4o-mini');
 
-      // Retry 1 after primary failed -> first fallback (google/gemini-1.5-flash)
       const retry1 = await vm.route(
         buildRequest({
           reason: 'retry',
           state: initialRoute.state,
-          failed: {
-            model: createTestModel({ provider: 'openai', id: 'gpt-4o-mini' }),
-            thinkingLevel: 'medium',
-            message: {
-              ...createAssistantMsg('', 0),
-              provider: 'openai',
-              model: 'gpt-4o-mini',
-              stopReason: 'error',
-              errorMessage: '429 Too Many Requests',
-            },
-          },
+          failed: createFailedAttempt(
+            'openai',
+            'gpt-4o-mini',
+            '429 Too Many Requests',
+          ),
         }),
         mockState.lastExtensionContext!,
       );
       expect(retry1.model.provider).toBe('google');
       expect(retry1.model.id).toBe('gemini-1.5-flash');
 
-      // Turn 2 user request on same tier (medium, unpinned) -> sticks to working fallback (gemini-1.5-flash)
+      // Turn 2 user request on same tier (medium, unpinned) sticks to working fallback
       const turn2Route = await vm.route(
         buildRequest({
           reason: 'user',
           state: retry1.state,
           messages: [
-            { role: 'user', content: 'fix this bug', timestamp: Date.now() },
+            createUserMsg('fix this bug'),
             createAssistantMsg('fixed', 0.001),
-            {
-              role: 'user',
-              content: 'also update the test',
-              timestamp: Date.now(),
-            },
+            createUserMsg('also update the test'),
           ],
         }),
         mockState.lastExtensionContext!,
@@ -770,25 +721,16 @@ describe('provider.ts (virtual models)', () => {
         'Preserved fallback google/gemini-1.5-flash for medium tier.',
       );
 
-      // If gemini-1.5-flash now fails on Turn 2 -> advances to 2nd fallback (gpt-4o-fallback-2), NOT back to broken primary
+      // Failing gemini-1.5-flash advances to 2nd fallback, NOT back to broken primary
       const retry2 = await vm.route(
         buildRequest({
           reason: 'retry',
           state: turn2Route.state,
-          failed: {
-            model: createTestModel({
-              provider: 'google',
-              id: 'gemini-1.5-flash',
-            }),
-            thinkingLevel: 'medium',
-            message: {
-              ...createAssistantMsg('', 0),
-              provider: 'google',
-              model: 'gemini-1.5-flash',
-              stopReason: 'error',
-              errorMessage: '503 Service Unavailable',
-            },
-          },
+          failed: createFailedAttempt(
+            'google',
+            'gemini-1.5-flash',
+            '503 Service Unavailable',
+          ),
         }),
         mockState.lastExtensionContext!,
       );
@@ -805,55 +747,21 @@ describe('provider.ts (virtual models)', () => {
         resolvedThinkingLevels: ['low', 'medium', 'high'],
       };
       mockState.currentConfig.classifierModel = { model: 'auto' };
-      const classifySpy = vi.fn().mockResolvedValue({
-        api: 'typesafe-system-one',
-        provider: 'typesafe',
-        model: 'jev-latest',
-        stopReason: 'stop',
-        timestamp: Date.now(),
-        answers: {
-          tier: {
-            type: 'choice',
-            choice: 'low',
-            probabilities: { high: 0.05, medium: 0.05, low: 0.9 },
-            confidence: 0.9,
-          },
-        },
-      });
+      const classifySpy = vi
+        .fn()
+        .mockResolvedValue(createClassifyResult('low'));
       mockState.currentModelRegistry!.getAvailableOfType = vi
         .fn()
-        .mockResolvedValue([
-          {
-            type: 'classifier',
-            id: 'jev-latest',
-            name: 'Jev Latest',
-            api: 'typesafe-system-one',
-            provider: 'typesafe',
-            baseUrl: 'https://api.typesafe.ai',
-            input: ['text'],
-            contextWindow: 32000,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          },
-        ]);
+        .mockResolvedValue([createNativeClassifier()]);
       mockState.currentModelRegistry!.classify = classifySpy;
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
+      const vm = registerBalancedVm();
 
-      // Turn 1: classifier selects low tier -> auto-pins balanced to low
+      // Turn 1: classifier selects low -> auto-pins balanced to low
       const turn1 = await vm.route(
-        buildRequest({
-          messages: [
-            {
-              role: 'user',
-              content: 'summarize this file',
-              timestamp: Date.now(),
-            },
-          ],
-        }),
+        buildRequest({ messages: [createUserMsg('summarize this file')] }),
         mockState.lastExtensionContext!,
       );
-
       expect(turn1.model.id).toBe('gpt-4o-nano');
       expect(mockState.pinnedTierByProfile.balanced).toBe('low');
       expect(mockState.lastDecision?.reasoning).toContain(
@@ -861,116 +769,67 @@ describe('provider.ts (virtual models)', () => {
       );
       expect(classifySpy).toHaveBeenCalledTimes(1);
 
-      // Turn 2: complex architecture prompt stays pinned to low without calling classifier again
+      // Turn 2: stays pinned to low without invoking classifier again
       const turn2 = await vm.route(
         buildRequest({
           state: turn1.state,
           messages: [
-            {
-              role: 'user',
-              content: 'summarize this file',
-              timestamp: Date.now(),
-            },
+            createUserMsg('summarize this file'),
             createAssistantMsg('summary'),
-            {
-              role: 'user',
-              content:
-                'design a comprehensive multi-region architecture migration plan',
-              timestamp: Date.now(),
-            },
+            createUserMsg(
+              'design a comprehensive multi-region architecture migration plan',
+            ),
           ],
         }),
         mockState.lastExtensionContext!,
       );
-
       expect(turn2.model.id).toBe('gpt-4o-nano');
       expect(mockState.pinnedTierByProfile.balanced).toBe('low');
       expect(classifySpy).toHaveBeenCalledTimes(1);
 
-      // User unpins (/router pin auto) -> Turn 3 dynamically routes to high and does NOT re-auto-pin
+      // User unpins -> Turn 3 dynamically routes to high and does NOT re-auto-pin
       delete mockState.pinnedTierByProfile.balanced;
-      classifySpy.mockResolvedValueOnce({
-        api: 'typesafe-system-one',
-        provider: 'typesafe',
-        model: 'jev-latest',
-        stopReason: 'stop',
-        timestamp: Date.now(),
-        answers: {
-          tier: {
-            type: 'choice',
-            choice: 'high',
-            probabilities: { high: 0.95, medium: 0.03, low: 0.02 },
-            confidence: 0.95,
-          },
-        },
-      });
+      classifySpy.mockResolvedValueOnce(createClassifyResult('high'));
 
       const turn3 = await vm.route(
         buildRequest({
           state: turn2.state,
           messages: [
-            {
-              role: 'user',
-              content: 'summarize this file',
-              timestamp: Date.now(),
-            },
+            createUserMsg('summarize this file'),
             createAssistantMsg('summary'),
-            {
-              role: 'user',
-              content:
-                'design a comprehensive multi-region architecture migration plan',
-              timestamp: Date.now(),
-            },
+            createUserMsg(
+              'design a comprehensive multi-region architecture migration plan',
+            ),
             createAssistantMsg('draft'),
-            {
-              role: 'user',
-              content: 'now analyze the deep architectural tradeoffs',
-              timestamp: Date.now(),
-            },
+            createUserMsg('now analyze the deep architectural tradeoffs'),
           ],
         }),
         mockState.lastExtensionContext!,
       );
-
       expect(turn3.model.id).toBe('gpt-4o');
       expect(mockState.pinnedTierByProfile.balanced).toBeUndefined();
       expect(classifySpy).toHaveBeenCalledTimes(2);
     });
 
     it('should preserve request.state reference when VirtualRouterState does not change across continuations', async () => {
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
+      const vm = registerBalancedVm();
 
-      // Initial user turn -> produces initial state
       const turn1 = await vm.route(
-        buildRequest({
-          reason: 'user',
-          messages: [
-            { role: 'user', content: 'fix this bug', timestamp: Date.now() },
-          ],
-        }),
+        buildRequest({ messages: [createUserMsg('fix this bug')] }),
         mockState.lastExtensionContext!,
       );
       expect(turn1.state).toBeDefined();
 
-      // First tool-result continuation -> updates reasoning to "Preserved ...", so state object changes once
       const cont1 = await vm.route(
-        buildRequest({
-          reason: 'continuation',
-          state: turn1.state,
-        }),
+        buildRequest({ reason: 'continuation', state: turn1.state }),
         mockState.lastExtensionContext!,
       );
       expect(cont1.state).toBeDefined();
       expect(cont1.state).not.toBe(turn1.state);
 
-      // Subsequent tool-result continuations -> identical routing state, returns exact same state reference
-      // so Pi does not append redundant pi.virtual-model-state session entries
+      // Subsequent continuation returns exact same state reference
       const cont2 = await vm.route(
-        buildRequest({
-          reason: 'continuation',
-          state: cont1.state,
-        }),
+        buildRequest({ reason: 'continuation', state: cont1.state }),
         mockState.lastExtensionContext!,
       );
       expect(cont2.state).toBe(cont1.state);
@@ -987,10 +846,7 @@ describe('provider.ts (virtual models)', () => {
           }),
         hasConfiguredAuth: () => true,
       };
-      registerRouterProvider(mockPi, mockState, mockActions);
-      expect(registeredVirtualModels.get('router/balanced')!.input).toEqual([
-        'text',
-      ]);
+      expect(registerBalancedVm().input).toEqual(['text']);
 
       // Once at least one fallback or tier supports image, virtual model re-registers with ['text', 'image']
       mockState.currentModelRegistry = {
@@ -1004,11 +860,7 @@ describe('provider.ts (virtual models)', () => {
           }),
         hasConfiguredAuth: () => true,
       };
-      registerRouterProvider(mockPi, mockState, mockActions);
-      expect(registeredVirtualModels.get('router/balanced')!.input).toEqual([
-        'text',
-        'image',
-      ]);
+      expect(registerBalancedVm().input).toEqual(['text', 'image']);
     });
 
     it('should fall down to a lower vision-capable tier when high tier is text-only and an image is attached', async () => {
@@ -1023,18 +875,15 @@ describe('provider.ts (virtual models)', () => {
           reasoning: true,
         });
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-      mockState.pinnedTierByProfile['balanced'] = 'high';
+      const vm = registerBalancedVm();
+      mockState.pinnedTierByProfile.balanced = 'high';
 
       const route = await vm.route(
         buildRequest({
           messages: [
-            {
-              role: 'user',
-              content: [{ type: 'image', mimeType: 'image/png', data: 'png' }],
-              timestamp: Date.now(),
-            },
+            createUserMsg([
+              { type: 'image', mimeType: 'image/png', data: 'png' },
+            ]),
           ],
         }),
         mockState.lastExtensionContext!,
@@ -1045,57 +894,28 @@ describe('provider.ts (virtual models)', () => {
     });
 
     it('should preserve active primary model on context-overflow or length recovery retries when compacted history fits', async () => {
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
+      const vm = registerBalancedVm();
+      mockState.pinnedTierByProfile.balanced = 'medium';
+      mockState.lastDecision = createMediumDecision();
 
-      mockState.pinnedTierByProfile['balanced'] = 'medium';
-      mockState.lastDecision = {
-        profile: 'balanced',
-        tier: 'medium',
-        phase: 'implementation',
-        targetProvider: 'openai',
-        targetModelId: 'gpt-4o-mini',
-        targetLabel: 'openai/gpt-4o-mini',
-        thinking: 'medium',
-        reasoning: 'Pinned medium',
-        timestamp: Date.now(),
-      };
-
-      const failedModel = createTestModel({
-        provider: 'openai',
-        id: 'gpt-4o-mini',
-        contextWindow: 128000,
-      });
-      const overflowFailedMsg: AssistantMessage = {
-        ...createAssistantMsg('', 0),
-        provider: 'openai',
-        model: 'gpt-4o-mini',
-        stopReason: 'error',
-        errorMessage:
-          "This model's maximum context length is 128000 tokens. However, your messages resulted in 135000 tokens. This exceeds the context window.",
-      };
+      const overflowError =
+        "This model's maximum context length is 128000 tokens. However, your messages resulted in 135000 tokens. This exceeds the context window.";
 
       const compactedRetry = await vm.route(
         buildRequest({
           reason: 'retry',
           messages: [
-            {
-              role: 'user',
-              content:
-                'The conversation history before this point was compacted into the following summary:\n\n<summary>\nShort summary\n</summary>',
-              timestamp: Date.now(),
-            },
-            { role: 'user', content: 'continue', timestamp: Date.now() },
+            createUserMsg(
+              'The conversation history before this point was compacted into the following summary:\n\n<summary>\nShort summary\n</summary>',
+            ),
+            createUserMsg('continue'),
           ],
-          failed: {
-            model: failedModel,
-            thinkingLevel: 'medium',
-            message: overflowFailedMsg,
-          },
+          failed: createFailedAttempt('openai', 'gpt-4o-mini', overflowError, {
+            contextWindow: 128000,
+          }),
         }),
         mockState.lastExtensionContext!,
       );
-
       expect(compactedRetry.model.provider).toBe('openai');
       expect(compactedRetry.model.id).toBe('gpt-4o-mini');
       expect(mockState.lastDecision?.isFallback).toBeUndefined();
@@ -1103,31 +923,17 @@ describe('provider.ts (virtual models)', () => {
         'Retrying openai/gpt-4o-mini after context compaction recovery.',
       );
 
-      // Conversely, if messages STILL exceed failedModel.contextWindow, rotate to the larger-window fallback
-      const tinyFailedModel = createTestModel({
-        provider: 'openai',
-        id: 'gpt-4o-mini',
-        contextWindow: 100,
-      });
+      // If messages STILL exceed failedModel.contextWindow, rotate to larger-window fallback
       const uncompactedGiantRetry = await vm.route(
         buildRequest({
           reason: 'retry',
-          messages: [
-            {
-              role: 'user',
-              content: 'x'.repeat(2000),
-              timestamp: Date.now(),
-            },
-          ],
-          failed: {
-            model: tinyFailedModel,
-            thinkingLevel: 'medium',
-            message: overflowFailedMsg,
-          },
+          messages: [createUserMsg('x'.repeat(2000))],
+          failed: createFailedAttempt('openai', 'gpt-4o-mini', overflowError, {
+            contextWindow: 100,
+          }),
         }),
         mockState.lastExtensionContext!,
       );
-
       expect(uncompactedGiantRetry.model.provider).toBe('google');
       expect(uncompactedGiantRetry.model.id).toBe('gemini-1.5-flash');
       expect(mockState.lastDecision?.isFallback).toBe(true);
@@ -1137,11 +943,8 @@ describe('provider.ts (virtual models)', () => {
       mockState.modelCooldowns = new Map<string, ModelCooldownEntry>([
         ['openai/gpt-4o-mini', { until: Date.now() + 45_000, status: 429 }],
       ]);
+      const vm = registerBalancedVm();
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-
-      // Direct request skips cooled-down gpt-4o-mini in favor of gemini-1.5-flash
       const directRoute = await vm.route(
         buildRequest({ reason: 'direct' }),
         mockState.lastExtensionContext!,
@@ -1149,13 +952,8 @@ describe('provider.ts (virtual models)', () => {
       expect(directRoute.model.provider).toBe('google');
       expect(directRoute.model.id).toBe('gemini-1.5-flash');
 
-      // User request skips cooled-down gpt-4o-mini and records cooldown fallback reason
       const userRoute = await vm.route(
-        buildRequest({
-          messages: [
-            { role: 'user', content: 'fix this bug', timestamp: Date.now() },
-          ],
-        }),
+        buildRequest({ messages: [createUserMsg('fix this bug')] }),
         mockState.lastExtensionContext!,
       );
       expect(userRoute.model.provider).toBe('google');
@@ -1165,7 +963,7 @@ describe('provider.ts (virtual models)', () => {
         'while openai/gpt-4o-mini is cooling down',
       );
 
-      // Tool-result continuations must NOT switch models mid-turn due to a transient cooldown
+      // Continuations must NOT switch models mid-turn due to a transient cooldown
       mockState.currentModelRegistry!.hasConfiguredAuth = () => true;
       const continuationRoute = await vm.route(
         buildRequest({
@@ -1173,17 +971,7 @@ describe('provider.ts (virtual models)', () => {
           state: {
             phase: 'implementation',
             tier: 'medium',
-            lastDecision: {
-              profile: 'balanced',
-              tier: 'medium',
-              phase: 'implementation',
-              targetProvider: 'openai',
-              targetModelId: 'gpt-4o-mini',
-              targetLabel: 'openai/gpt-4o-mini',
-              thinking: 'medium',
-              reasoning: 'Initial turn',
-              timestamp: Date.now(),
-            },
+            lastDecision: createMediumDecision({ reasoning: 'Initial turn' }),
           },
         }),
         mockState.lastExtensionContext!,
@@ -1191,15 +979,11 @@ describe('provider.ts (virtual models)', () => {
       expect(continuationRoute.model.id).toBe('gpt-4o-mini');
       expect(mockState.lastDecision?.isFallback).toBeUndefined();
 
-      // When fallback lacks credentials, still uses primary as last resort without marking isFallback
+      // When fallback lacks credentials, uses primary as last resort without marking isFallback
       mockState.currentModelRegistry!.hasConfiguredAuth = (model: Model<Api>) =>
         model.provider !== 'google';
       const lastResortRoute = await vm.route(
-        buildRequest({
-          messages: [
-            { role: 'user', content: 'fix this bug', timestamp: Date.now() },
-          ],
-        }),
+        buildRequest({ messages: [createUserMsg('fix this bug')] }),
         mockState.lastExtensionContext!,
       );
       expect(lastResortRoute.model.id).toBe('gpt-4o-mini');
@@ -1211,38 +995,26 @@ describe('provider.ts (virtual models)', () => {
         model: 'openai/gpt-4o-nano',
         thinking: 'low',
       };
-      const realUserMsg = {
-        role: 'user' as const,
-        content: 'fast summary',
-        timestamp: Date.now(),
-      };
+      const realUserMsg = createUserMsg('fast summary');
       const ctxWithBranch: TestExtensionContext = {
         modelRegistry: mockState.currentModelRegistry,
         sessionManager: {
           getSessionId: () => 'sess_abc',
           getBranch: () => [
             { type: 'message', message: realUserMsg },
-            {
-              type: 'custom_message',
-              customType: 'plan-mode-context',
-            },
+            { type: 'custom_message', customType: 'plan-mode-context' },
           ],
         },
       };
 
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
-
+      const vm = registerBalancedVm();
       const route = await vm.route(
         buildRequest({
           messages: [
             realUserMsg,
-            {
-              role: 'user',
-              content:
-                'think hard step by step\narchitecture\ndesign\ntradeoff\nmultiline injected instructions',
-              timestamp: Date.now(),
-            },
+            createUserMsg(
+              'think hard step by step\narchitecture\ndesign\ntradeoff\nmultiline injected instructions',
+            ),
           ],
         }),
         ctxWithBranch,
@@ -1264,7 +1036,6 @@ describe('provider.ts (virtual models)', () => {
           now,
         ),
       ).toBe(12_000);
-      // ISO-8601 date strings must parse as dates rather than leading year via parseFloat
       expect(
         parseRetryAfterMs(
           { 'retry-after': new Date(now + 18_000).toISOString() },
@@ -1287,7 +1058,7 @@ describe('provider.ts (virtual models)', () => {
         getActiveCooldownRemainingMs(cooldowns, 'openai/gpt-6.2-sol', now),
       ).toBe(25_000);
 
-      // Headerless 429 still applies default 15s cooldown, while headerless 503 does not
+      // Headerless 429 applies default 15s cooldown; headerless 503 does not
       expect(
         applyProviderResponseCooldown(
           cooldowns,
@@ -1346,20 +1117,7 @@ describe('provider.ts (virtual models)', () => {
         toolName: 'codemode',
         content: [{ type: 'text', text: 'classified' }],
         isError: false,
-        usage: {
-          input: 1000,
-          output: 10,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 1010,
-          cost: {
-            input: 0.004,
-            output: 0,
-            cacheRead: 0,
-            cacheWrite: 0,
-            total: 0.004,
-          },
-        },
+        usage: createUsage(0.004, 1000, 10),
         timestamp: Date.now(),
       };
       const turnEndMsg = createAssistantMsg('turn-end', 0.01);
@@ -1369,7 +1127,6 @@ describe('provider.ts (virtual models)', () => {
           toolResults: [toolResultWithUsage],
         }),
       ).toBeCloseTo(0.014);
-      // Subsequent check should not double-count either message or toolResult
       expect(extractUncountedMessageCost(turnEndMsg)).toBe(0);
       expect(extractUncountedMessageCost(toolResultWithUsage)).toBe(0);
     });
@@ -1394,10 +1151,7 @@ describe('provider.ts (virtual models)', () => {
         usage: { cost: { total: 0.0025 } },
       };
       expect(
-        extractUncountedMessageCost({
-          type: 'session_tree',
-          summaryEntry,
-        }),
+        extractUncountedMessageCost({ type: 'session_tree', summaryEntry }),
       ).toBeCloseTo(0.0025);
       expect(extractUncountedMessageCost(summaryEntry)).toBe(0);
 
@@ -1419,15 +1173,15 @@ describe('provider.ts (virtual models)', () => {
         0,
       );
 
-      // Shallow-cloned projected messages (e.g. context_edit, blockImages, or pi.on('context'))
-      // share the underlying usage object and must not be double-counted across turns
+      // Shallow-cloned projected messages share usage object and must not be double-counted
       const originalAssistant = createAssistantMsg('with secret', 0.045);
       expect(extractUncountedMessageCost(originalAssistant)).toBe(0.045);
-      const projectedClone = {
-        ...originalAssistant,
-        content: [{ type: 'text' as const, text: '[REDACTED]' }],
-      };
-      expect(extractUncountedMessageCost(projectedClone)).toBe(0);
+      expect(
+        extractUncountedMessageCost({
+          ...originalAssistant,
+          content: [{ type: 'text' as const, text: '[REDACTED]' }],
+        }),
+      ).toBe(0);
     });
   });
 
@@ -1435,8 +1189,7 @@ describe('provider.ts (virtual models)', () => {
     it('should not mutate inFlightModelRef on direct requests, reject virtual targets, abort cleanly during classification, and keep continuation state flat', async () => {
       // 1. Direct requests preserve existing inFlightModelRef
       mockState.inFlightModelRef = 'openai/gpt-4o';
-      registerRouterProvider(mockPi, mockState, mockActions);
-      const vm = registeredVirtualModels.get('router/balanced')!;
+      const vm = registerBalancedVm();
 
       const directRoute = await vm.route(
         buildRequest({ reason: 'direct' }),
@@ -1445,7 +1198,7 @@ describe('provider.ts (virtual models)', () => {
       expect(directRoute.model.id).toBe('gpt-4o-mini');
       expect(mockState.inFlightModelRef).toBe('openai/gpt-4o');
 
-      // 2. Rejects virtual targets (api === 'pi-virtual') under non-router providers and falls back to physical model
+      // 2. Rejects virtual targets (api === 'pi-virtual') under non-router providers and falls back
       mockState.currentConfig.profiles.balanced.medium = {
         model: 'jev/auto',
         fallbacks: ['openai/gpt-4o-mini'],
@@ -1453,32 +1206,26 @@ describe('provider.ts (virtual models)', () => {
       const baseRegistry = mockState.currentModelRegistry!;
       mockState.currentModelRegistry = {
         ...baseRegistry,
-        find: (provider: string, modelId: string) => {
-          if (provider === 'jev' && modelId === 'auto') {
-            return createTestModel({
-              provider: 'jev',
-              id: 'auto',
-              api: 'pi-virtual' as Api,
-            });
-          }
-          return baseRegistry.find(provider, modelId);
-        },
+        find: (provider: string, modelId: string) =>
+          provider === 'jev' && modelId === 'auto'
+            ? createTestModel({
+                provider: 'jev',
+                id: 'auto',
+                api: 'pi-virtual' as Api,
+              })
+            : baseRegistry.find(provider, modelId),
       };
       mockState.lastExtensionContext = {
         modelRegistry: mockState.currentModelRegistry,
       };
       const fallbackFromVirtual = await vm.route(
-        buildRequest({
-          messages: [
-            { role: 'user', content: 'fix bug', timestamp: Date.now() },
-          ],
-        }),
+        buildRequest({ messages: [createUserMsg('fix bug')] }),
         mockState.lastExtensionContext,
       );
       expect(fallbackFromVirtual.model.provider).toBe('openai');
       expect(fallbackFromVirtual.model.id).toBe('gpt-4o-mini');
 
-      // Consecutive continuations after fallback produce identical state without nested "(Original: ... (Original: ...))"
+      // Consecutive continuations after fallback produce identical state without nested "(Original: ...)"
       const cont1 = await vm.route(
         buildRequest({
           reason: 'continuation',
@@ -1517,19 +1264,178 @@ describe('provider.ts (virtual models)', () => {
         vm.route(
           buildRequest({
             signal: abortController.signal,
-            messages: [
-              {
-                role: 'user',
-                content: 'plan architecture',
-                timestamp: Date.now(),
-              },
-            ],
+            messages: [createUserMsg('plan architecture')],
           }),
           mockState.lastExtensionContext,
         ),
       ).rejects.toThrow('User pressed Escape');
       expect(mockState.pinnedTierByProfile.balanced).toBeUndefined();
       expect(mockState.lastDecision).toBeUndefined();
+    });
+
+    it('should emit classifier usage via recordClassifierUsage without double-counting cost, including failed billed attempts', async () => {
+      const recorded: UsageRecord[] = [];
+      mockActions.recordClassifierUsage = vi.fn((record: UsageRecord) => {
+        recorded.push(record);
+        mockState.accumulatedCost += extractUncountedMessageCost({
+          type: 'usage',
+          usage: record.usage,
+        });
+      });
+
+      mockState.currentConfig.classifierModel = { model: 'auto' };
+      mockState.currentModelRegistry!.getAvailableOfType = vi
+        .fn()
+        .mockResolvedValue([
+          createNativeClassifier({
+            id: 'jev-1.14',
+            name: 'Jev 1.14',
+            provider: 'opencode-go',
+            baseUrl: 'https://opencode.ai/zen/go/v1',
+            input: ['text', 'image'],
+            contextWindow: 32768,
+            cost: { input: 0.042, output: 0, cacheRead: 0, cacheWrite: 0 },
+          }),
+        ]);
+      // Classifier returns error after being billed -> router falls back to heuristics, still recording usage once
+      mockState.currentModelRegistry!.classify = vi.fn().mockResolvedValue(
+        createClassifyResult(null, {
+          provider: 'opencode-go',
+          model: 'jev-1.14',
+          errorMessage: 'Malformed answers',
+          usage: createUsage(0.0004, 200, 1),
+        }),
+      );
+
+      const vm = registerBalancedVm();
+      const route = await vm.route(
+        buildRequest({ messages: [createUserMsg('fix this bug')] }),
+        mockState.lastExtensionContext!,
+      );
+
+      expect(route.model.id).toBe('gpt-4o-mini');
+      expect(mockActions.recordClassifierUsage).toHaveBeenCalledTimes(1);
+      expect(recorded[0]).toMatchObject({
+        kind: 'router-classifier',
+        provider: 'opencode-go',
+        model: 'jev-1.14',
+        note: 'native',
+      });
+      expect(mockState.accumulatedCost).toBeCloseTo(0.0004, 8);
+
+      // Non-finite usage cost must be ignored rather than corrupting accumulatedCost
+      expect(
+        extractUncountedMessageCost({
+          type: 'usage',
+          usage: { cost: { total: Number.POSITIVE_INFINITY } },
+        }),
+      ).toBe(0);
+
+      // Classifier spend pushing accumulatedCost over maxSessionBudget immediately downgrades high -> medium
+      mockState.currentConfig.maxSessionBudget = 0.001;
+      mockState.accumulatedCost = 0.0008;
+      mockState.currentModelRegistry!.classify = vi.fn().mockResolvedValue(
+        createClassifyResult('high', {
+          provider: 'opencode-go',
+          model: 'jev-1.14',
+          usage: createUsage(0.0003, 200, 1),
+        }),
+      );
+
+      const budgetRoute = await vm.route(
+        buildRequest({ messages: [createUserMsg('design the system')] }),
+        mockState.lastExtensionContext!,
+      );
+      expect(budgetRoute.model.id).toBe('gpt-4o-mini');
+      expect(mockState.lastDecision?.tier).toBe('medium');
+      expect(mockState.lastDecision?.isBudgetForced).toBe(true);
+      expect(mockState.accumulatedCost).toBeCloseTo(0.0011, 8);
+    });
+
+    it('should keep just-failed model behind cooled-down fallbacks on non-recovery retry, enforce mid-turn branch UsageEntry budget on continuation, and report intra-tier vision fallback cleanly', async () => {
+      // 1. Non-recovery retry: primary failed (HTTP 500, no cooldown), fallback has an older cooldown.
+      mockState.modelCooldowns = new Map<string, ModelCooldownEntry>([
+        [
+          'google/gemini-1.5-flash',
+          { until: Date.now() + 30_000, status: 429 },
+        ],
+      ]);
+      mockState.pinnedTierByProfile.balanced = 'medium';
+      mockState.lastDecision = createMediumDecision();
+      const vm = registerBalancedVm();
+
+      const retryRoute = await vm.route(
+        buildRequest({
+          reason: 'retry',
+          failed: createFailedAttempt(
+            'openai',
+            'gpt-4o-mini',
+            '500 Internal Server Error',
+          ),
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(retryRoute.model.provider).toBe('google');
+      expect(retryRoute.model.id).toBe('gemini-1.5-flash');
+
+      // 2. Mid-turn pi.appendUsage() UsageEntry on branch triggers budget downgrade on continuation
+      mockState.modelCooldowns.clear();
+      delete mockState.pinnedTierByProfile.balanced;
+      mockState.currentConfig.maxSessionBudget = 0.05;
+      mockState.accumulatedCost = 0.01;
+      const continuationCtx: TestExtensionContext = {
+        modelRegistry: mockState.currentModelRegistry,
+        sessionManager: {
+          getBranch: () => [
+            { type: 'usage', usage: { cost: { total: 0.045 } } },
+          ],
+        },
+      };
+      const contRoute = await vm.route(
+        buildRequest({
+          reason: 'continuation',
+          state: {
+            phase: 'planning',
+            tier: 'high',
+            lastDecision: createDecision({ reasoning: 'Initial planning' }),
+          },
+        }),
+        continuationCtx,
+      );
+      expect(contRoute.model.id).toBe('gpt-4o-mini');
+      expect(mockState.lastDecision?.tier).toBe('medium');
+      expect(mockState.lastDecision?.isBudgetForced).toBe(true);
+      expect(mockState.accumulatedCost).toBeCloseTo(0.055, 6);
+
+      // 3. Intra-tier vision fallback reports accurate reasoning
+      mockState.currentConfig.maxSessionBudget = undefined;
+      mockState.lastDecision = undefined;
+      mockState.pinnedTierByProfile.balanced = 'medium';
+      mockState.currentModelRegistry!.find = (
+        provider: string,
+        modelId: string,
+      ) =>
+        createTestModel({
+          provider,
+          id: modelId,
+          input: modelId === 'gemini-1.5-flash' ? ['text', 'image'] : ['text'],
+          reasoning: true,
+        });
+
+      const visionRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg([
+              { type: 'image', mimeType: 'image/png', data: 'png' },
+            ]),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(visionRoute.model.id).toBe('gemini-1.5-flash');
+      expect(visionRoute.state?.lastDecision.reasoning).toContain(
+        'because openai/gpt-4o-mini does not support image attachments',
+      );
     });
   });
 });

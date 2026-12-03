@@ -31,7 +31,7 @@ For every request sent to a `router/*` virtual model, `route(request, ctx)` insp
   1. **Budget Check**: If `maxSessionBudget` is configured and session spend exceeds it, downgrades `high` tier requests to `medium`.
   2. **Manual Pin**: Uses the tier pinned via `/router pin` or `/router fix`.
   3. **Custom Rules**: Matches keyword-based rules defined in config against the user prompt.
-  4. **Classifier (Optional)**: When `classifierModel` is configured, prefers Pi's native decision models (`ctx.modelRegistry.classify()` with `"auto"` — preferring image-capable classifiers when images are attached and falling back across configured providers on error — TypeSafe Jev, Radius `pi-decision` models, GitHub Copilot `gpt-6-luna-decisions` / `microsoft-decision-1`, Cloudflare Clef / Clef Omni, OpenAI GPT-6 Luna, OpenRouter System One, or `llama.cpp` classifiers, with image filtering, `sessionId` correlation, and text-only fallback) and falls back to chat LLM classification (`ctx.modelRegistry.streamSimple()` with `disableContinuation: true`).
+  4. **Classifier (Optional)**: When `classifierModel` is configured, prefers Pi's native decision models (`ctx.modelRegistry.classify()` with `"auto"` — preferring vision-capable classifiers and vision-capable cross-provider fallbacks when images are attached — TypeSafe Jev, Radius `pi-decision` models, GitHub Copilot `gpt-6-luna-decisions` / `microsoft-decision-1`, OpenCode Zen/Go `jev-1.13` / `jev-1.14` / `gemini-decision-1` / `gpt-6-luna-decision`, Baseten decision models, Cloudflare Clef / Clef Omni, OpenAI GPT-6 Luna, OpenRouter System One, or `llama.cpp` classifiers, with image filtering, `sessionId` correlation, and text-only fallback) and falls back to chat LLM classification (`ctx.modelRegistry.streamSimple()` with `disableContinuation: true`). Classifier usage and cost are recorded via `pi.appendUsage()` (`kind: "router-classifier"`) so Pi's native footer and `/session` breakdown include classifier spend without double-counting in `maxSessionBudget`.
   5. **Heuristics (Fallback)**: Uses fast local heuristics (keyword/length/tool-use analysis) if the classifier is off or fails.
   6. **Biased Stickiness**: The `phaseBias` setting modulates heuristic thresholds and low-confidence classifier probabilities to keep the router in a consistent phase.
   7. **First-Turn Auto-Pin (Optional)**: When `autoPinFirstTurnDecision` is enabled, the router automatically pins the active profile to the tier selected on the first turn of a conversation. Users can run `/router pin auto` at any time to unpin and return to dynamic per-turn routing.
@@ -51,11 +51,11 @@ The extension is modularized for maintainability:
 
 ## State & Persistence
 
-The router state is persisted using `pi.appendEntry` with a custom type `router-state`. This allows the router to:
+The router state is persisted using `pi.appendEntry` with a custom type `router-state`, and out-of-band classifier usage is recorded via `pi.appendUsage` (`kind: "router-classifier"`). This allows the router to:
 
 - Restore the active profile and pins across agent relaunches.
 - Maintain independent pins and state for different conversation branches.
-- Track accumulated session costs safely.
+- Track accumulated session costs accurately across turns, classifiers, compactions, and `/tree` branch summaries (including root-level summaries) while keeping Pi's native footer and `/session` stats in sync.
 
 ## Reliability: Fallback Chains & Rate-Limit Cooldowns
 

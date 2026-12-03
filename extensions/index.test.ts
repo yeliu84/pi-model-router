@@ -8,11 +8,14 @@ import type {
   RouterExtensionAPI,
   RouterModelSelectEvent,
   RouterThinkingLevelSelectEvent,
+  UsageRecord,
 } from './types';
 import routerExtension from './index';
 
 const _extensionFactoryTypeCheck: ExtensionFactory = routerExtension;
 void _extensionFactoryTypeCheck;
+
+let mockClassifierModel: { model: string } | undefined;
 
 vi.mock('./config', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./config')>();
@@ -20,6 +23,9 @@ vi.mock('./config', async (importOriginal) => {
     ...actual,
     loadRouterConfig: () => ({
       config: {
+        ...(mockClassifierModel
+          ? { classifierModel: mockClassifierModel }
+          : {}),
         profiles: {
           balanced: {
             high: { model: 'openai/gpt-4o' },
@@ -120,11 +126,9 @@ const createMockPi = (eventListeners: Record<string, TriggerHandler[]>) => ({
   setModel: vi.fn(async () => true),
   setThinkingLevel: vi.fn((_level: ThinkingLevel) => {}),
   appendEntry: vi.fn(() => {}),
+  appendUsage: vi.fn((_record: UsageRecord) => {}),
   on: vi.fn((event: string, handler: RegisteredHandler) => {
-    if (!eventListeners[event]) {
-      eventListeners[event] = [];
-    }
-    eventListeners[event].push((partialEvent, ctx) =>
+    (eventListeners[event] ??= []).push((partialEvent, ctx) =>
       handler(
         {
           model: { provider: 'router', id: 'balanced' },
@@ -143,117 +147,59 @@ describe('index.ts (orchestrator)', () => {
   let mockPi: ReturnType<typeof createMockPi> & RouterExtensionAPI<MockCtx>;
   let eventListeners: Record<string, TriggerHandler[]> = {};
 
+  const emit = async (
+    eventName: string,
+    ctx: MockCtx,
+    payload: Partial<FullRouterEvent> = {},
+  ) => {
+    for (const handler of eventListeners[eventName] ?? []) {
+      await handler(payload, ctx);
+    }
+  };
+
   beforeEach(() => {
+    mockClassifierModel = undefined;
     eventListeners = {};
     mockPi = createMockPi(eventListeners);
   });
 
-  it('should initialize and register commands, virtual models, and event hooks', () => {
+  it('should register commands, virtual models, and lifecycle hooks on init', () => {
     routerExtension(mockPi);
 
     expect(mockPi.registerVirtualModel).toHaveBeenCalledWith(
-      expect.objectContaining({
-        provider: 'router',
-        id: 'balanced',
-      }),
+      expect.objectContaining({ provider: 'router', id: 'balanced' }),
     );
     expect(mockPi.registerCommand).toHaveBeenCalledWith(
       'router',
       expect.any(Object),
     );
-    expect(mockPi.on).toHaveBeenCalledWith(
+    for (const hook of [
       'session_start',
-      expect.any(Function),
-    );
-    expect(mockPi.on).toHaveBeenCalledWith(
       'session_tree',
-      expect.any(Function),
-    );
-    expect(mockPi.on).toHaveBeenCalledWith(
       'model_select',
-      expect.any(Function),
-    );
-    expect(mockPi.on).toHaveBeenCalledWith('turn_end', expect.any(Function));
-  });
-
-  it('should restore state from session on session_start hook', async () => {
-    routerExtension(mockPi);
-
-    const mockCtx = buildMockCtx();
-    mockCtx.model = { provider: 'openai', id: 'gpt-4o' };
-    mockCtx.sessionManager.getBranch = () => [
-      {
-        type: 'custom',
-        customType: 'router-state',
-        data: {
-          enabled: true,
-          selectedProfile: 'balanced',
-          pinByProfile: { balanced: 'high' },
-          thinkingByProfile: {},
-          debugEnabled: true,
-          widgetEnabled: true,
-          accumulatedCost: 0.012,
-          timestamp: Date.now(),
-        },
-      },
-    ];
-
-    // Trigger session_start
-    const sessionStartHandlers = eventListeners['session_start'] || [];
-    for (const handler of sessionStartHandlers) {
-      await handler({}, mockCtx);
+      'turn_end',
+    ]) {
+      expect(mockPi.on).toHaveBeenCalledWith(hook, expect.any(Function));
     }
-
-    expect(mockCtx.ui.setStatus).toHaveBeenCalled();
-    expect(mockPi.setModel).toHaveBeenCalledWith(
-      expect.objectContaining({ provider: 'router', id: 'balanced' }),
-    );
-  });
-
-  it('should handle model select hook', async () => {
-    routerExtension(mockPi);
-
-    const mockCtx = buildMockCtx();
-
-    // Trigger session_start to initialize first
-    const sessionStartHandlers = eventListeners['session_start'] || [];
-    for (const handler of sessionStartHandlers) {
-      await handler({}, mockCtx);
-    }
-
-    const modelSelectHandlers = eventListeners['model_select'] || [];
-    for (const handler of modelSelectHandlers) {
-      await handler({ model: { provider: 'router', id: 'balanced' } }, mockCtx);
-    }
-
-    expect(mockCtx.ui.setStatus).toHaveBeenCalled();
   });
 
   describe('model_select event', () => {
-    it('should set routerEnabled=false and record lastNonRouterModel for non-router model', async () => {
+    it('should be a no-op before session_start and track router vs non-router switches once initialized', async () => {
       routerExtension(mockPi);
-
       const mockCtx = buildMockCtx();
 
-      // Initialize via session_start
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
+      mockPi.appendEntry.mockClear();
+      await emit('model_select', mockCtx, {
+        model: { provider: 'anthropic', id: 'claude-3-5-sonnet' },
+      });
+      expect(mockPi.appendEntry).not.toHaveBeenCalled();
 
-      // Clear appendEntry calls from initialization
+      await emit('session_start', mockCtx);
       mockPi.appendEntry.mockClear();
 
-      // Select a non-router model
-      const modelSelectHandlers = eventListeners['model_select'] || [];
-      for (const handler of modelSelectHandlers) {
-        await handler(
-          { model: { provider: 'anthropic', id: 'claude-3-5-sonnet' } },
-          mockCtx,
-        );
-      }
-
-      // Should have persisted state (routerEnabled=false, lastNonRouterModel set)
+      await emit('model_select', mockCtx, {
+        model: { provider: 'anthropic', id: 'claude-3-5-sonnet' },
+      });
       expect(mockPi.appendEntry).toHaveBeenCalledWith(
         'router-state',
         expect.objectContaining({
@@ -261,53 +207,35 @@ describe('index.ts (orchestrator)', () => {
           lastNonRouterModel: 'anthropic/claude-3-5-sonnet',
         }),
       );
-    });
 
-    it('should be a no-op before session_start (isInitialized=false)', async () => {
-      routerExtension(mockPi);
-
-      const mockCtx = buildMockCtx();
-
-      // Clear calls from constructor
-      mockPi.appendEntry.mockClear();
-      mockCtx.ui.setStatus.mockClear();
-
-      // Trigger model_select WITHOUT session_start first
-      const modelSelectHandlers = eventListeners['model_select'] || [];
-      for (const handler of modelSelectHandlers) {
-        await handler(
-          { model: { provider: 'anthropic', id: 'claude-3-5-sonnet' } },
-          mockCtx,
-        );
-      }
-
-      // Should NOT have persisted state or updated status
-      expect(mockPi.appendEntry).not.toHaveBeenCalled();
+      await emit('model_select', mockCtx, {
+        model: { provider: 'router', id: 'balanced' },
+      });
+      expect(mockCtx.ui.setStatus).toHaveBeenCalled();
     });
   });
 
   describe('thinking_level_select event', () => {
-    it('should apply thinking level as all-tier override for active profile', async () => {
+    it('should apply thinking overrides only when initialized, enabled, and active model matches profile', async () => {
       routerExtension(mockPi);
-
       const mockCtx = buildMockCtx();
 
-      // Initialize via session_start (sets routerEnabled=true, selectedProfile='balanced')
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
+      // Ignored before initialization
+      await emit('thinking_level_select', mockCtx, { level: 'low' });
+      expect(mockPi.appendEntry).not.toHaveBeenCalled();
 
-      // Clear appendEntry calls from initialization
+      // Ignored when router is disabled (non-router model)
+      mockCtx.model = { provider: 'openai', id: 'gpt-4o' };
+      await emit('session_start', mockCtx);
       mockPi.appendEntry.mockClear();
+      await emit('thinking_level_select', mockCtx, { level: 'medium' });
+      expect(mockPi.appendEntry).not.toHaveBeenCalled();
 
-      // Trigger thinking_level_select
-      const thinkingHandlers = eventListeners['thinking_level_select'] || [];
-      for (const handler of thinkingHandlers) {
-        handler({ level: 'high' }, mockCtx);
-      }
-
-      // Should persist state with thinking overrides for all tiers
+      // Applied when router is enabled and ctx.model matches selected profile
+      mockCtx.model = { provider: 'router', id: 'balanced' };
+      await emit('session_start', mockCtx);
+      mockPi.appendEntry.mockClear();
+      await emit('thinking_level_select', mockCtx, { level: 'high' });
       expect(mockPi.appendEntry).toHaveBeenCalledWith(
         'router-state',
         expect.objectContaining({
@@ -316,70 +244,51 @@ describe('index.ts (orchestrator)', () => {
           },
         }),
       );
+
+      // Ignored when ctx.model already switched away from active router profile
+      mockPi.appendEntry.mockClear();
+      mockCtx.model = { provider: 'anthropic', id: 'claude-3-5-sonnet' };
+      await emit('thinking_level_select', mockCtx, { level: 'medium' });
+      expect(mockPi.appendEntry).not.toHaveBeenCalled();
     });
 
-    it('should be ignored when router is not enabled', async () => {
-      routerExtension(mockPi);
-
+    it('should ignore sync and delayed thinking_level_select echoes from setModel, model_select, and syncPiThinkingLevel', async () => {
       const mockCtx = buildMockCtx();
-      // Set model to non-router so routerEnabled stays false after restore
+
+      // 1. Synchronous thinking_level_select inside pi.setModel during session_start
       mockCtx.model = { provider: 'openai', id: 'gpt-4o' };
-
-      // Initialize via session_start with non-router model
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      mockPi.appendEntry.mockClear();
-
-      // Trigger thinking_level_select
-      const thinkingHandlers = eventListeners['thinking_level_select'] || [];
-      for (const handler of thinkingHandlers) {
-        handler({ level: 'medium' }, mockCtx);
-      }
-
-      // Should NOT have called appendEntry (no persist because early return)
-      expect(mockPi.appendEntry).not.toHaveBeenCalled();
-    });
-
-    it('should be ignored before initialization', () => {
-      routerExtension(mockPi);
-
-      const mockCtx = buildMockCtx();
-
-      mockPi.appendEntry.mockClear();
-
-      // Trigger thinking_level_select without session_start
-      const thinkingHandlers = eventListeners['thinking_level_select'] || [];
-      for (const handler of thinkingHandlers) {
-        handler({ level: 'low' }, mockCtx);
-      }
-
-      expect(mockPi.appendEntry).not.toHaveBeenCalled();
-    });
-
-    it('should ignore thinking_level_select emitted by pi.setModel during session_start (defaultThinkingLevel in settings.json)', async () => {
-      const mockCtx = buildMockCtx();
-
-      // Simulate Pi >= 0.85.0 behavior where pi.setModel emits thinking_level_select
-      // with defaultThinkingLevel from settings.json
+      mockCtx.sessionManager.getBranch = () => [
+        {
+          type: 'custom',
+          customType: 'router-state',
+          data: {
+            enabled: true,
+            selectedProfile: 'balanced',
+            thinkingByProfile: {},
+            timestamp: Date.now(),
+          },
+        },
+      ];
       mockPi.setModel = vi.fn(async () => {
-        const thinkingHandlers = eventListeners['thinking_level_select'] || [];
-        for (const handler of thinkingHandlers) {
-          await handler({ level: 'medium' }, mockCtx);
-        }
+        mockCtx.model = { provider: 'router', id: 'balanced' };
+        await emit('thinking_level_select', mockCtx, { level: 'medium' });
+        setTimeout(() => {
+          void emit('thinking_level_select', mockCtx, { level: 'low' });
+        }, 0);
         return true;
+      });
+      // 2. Delayed echo from syncPiThinkingLevel during routing (issue #29)
+      mockPi.setThinkingLevel = vi.fn((level: ThinkingLevel) => {
+        setTimeout(() => {
+          void emit('thinking_level_select', mockCtx, { level });
+        }, 0);
       });
 
       routerExtension(mockPi);
+      await emit('session_start', mockCtx);
+      await new Promise((resolve) => setTimeout(resolve, 10));
 
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      expect(mockPi.appendEntry).toHaveBeenCalledWith(
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
         'router-state',
         expect.objectContaining({
           enabled: true,
@@ -387,69 +296,37 @@ describe('index.ts (orchestrator)', () => {
           thinkingByProfile: {},
         }),
       );
-    });
 
-    it('should ignore thinking_level_select when ctx.model does not match the active router profile', async () => {
-      routerExtension(mockPi);
-
-      const mockCtx = buildMockCtx();
-
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
+      // 3. Delayed echo emitted right after external model_select to router/balanced
       mockPi.appendEntry.mockClear();
-
-      // Simulate external model switch where Pi updates ctx.model and emits
-      // thinking_level_select before emitting model_select
-      mockCtx.model = { provider: 'anthropic', id: 'claude-3-5-sonnet' };
-      const thinkingHandlers = eventListeners['thinking_level_select'] || [];
-      for (const handler of thinkingHandlers) {
-        await handler({ level: 'medium' }, mockCtx);
-      }
-
-      expect(mockPi.appendEntry).not.toHaveBeenCalled();
-    });
-
-    it('should ignore async thinking_level_select echo emitted by syncPiThinkingLevel during routing (issue #29)', async () => {
-      const mockCtx = buildMockCtx();
-
-      // Simulate Pi's fire-and-forget `void this._extensionRunner.emit(...)`
-      // delayed by a microtask/timer (e.g. when another extension is loaded before pi-model-router)
-      mockPi.setThinkingLevel = vi.fn((level: ThinkingLevel) => {
-        setTimeout(() => {
-          const thinkingHandlers =
-            eventListeners['thinking_level_select'] || [];
-          for (const handler of thinkingHandlers) {
-            void handler({ level }, mockCtx);
-          }
-        }, 0);
+      await emit('model_select', mockCtx, {
+        model: { provider: 'router', id: 'balanced' },
       });
+      await emit('thinking_level_select', mockCtx, { level: 'high' });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(mockPi.appendEntry).not.toHaveBeenCalledWith(
+        'router-state',
+        expect.objectContaining({
+          thinkingByProfile: {
+            balanced: { high: 'high', medium: 'high', low: 'high' },
+          },
+        }),
+      );
 
-      routerExtension(mockPi);
-
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
+      // 4. Delayed echo from syncPiThinkingLevel during route()
       const vmDef = mockPi.registerVirtualModel.mock.lastCall?.[0];
       expect(vmDef).toBeDefined();
-
       mockPi.appendEntry.mockClear();
 
       await vmDef!.route(
         {
-          model: { id: 'balanced', provider: 'router' } as Model<Api>,
+          model: createTestModel({ id: 'balanced', provider: 'router' }),
           thinkingLevel: 'high',
           reason: 'user',
           messages: [{ role: 'user', content: 'just reply yes', timestamp: 0 }],
         },
         mockCtx,
       );
-
-      // Wait for async setTimeout(..., 0) echo to drain
       await new Promise((resolve) => setTimeout(resolve, 10));
 
       expect(mockPi.setThinkingLevel).toHaveBeenCalled();
@@ -461,21 +338,13 @@ describe('index.ts (orchestrator)', () => {
   });
 
   describe('restoreStateFromSession edge cases', () => {
-    it('should handle fresh session with no saved router-state entries without calling setModel redundantly', async () => {
+    it('should restore saved state, migrate legacy pinTier, skip redundant setModel, and handle restore failures', async () => {
       routerExtension(mockPi);
 
-      const mockCtx = buildMockCtx();
-      // Empty session, ctx.model is already router/balanced
-      mockCtx.sessionManager.getBranch = () => [];
-
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      // Should NOT call setModel when ctx.model is already router/balanced
+      // 1. Fresh session with ctx.model already router/balanced skips setModel
+      const freshCtx = buildMockCtx();
+      await emit('session_start', freshCtx);
       expect(mockPi.setModel).not.toHaveBeenCalled();
-      // Should persist initial state
       expect(mockPi.appendEntry).toHaveBeenCalledWith(
         'router-state',
         expect.objectContaining({
@@ -484,93 +353,11 @@ describe('index.ts (orchestrator)', () => {
           thinkingByProfile: {},
         }),
       );
-    });
 
-    it('should handle failed model restoration (setModel returns false)', async () => {
-      mockPi.setModel = vi.fn().mockResolvedValue(false);
-      routerExtension(mockPi);
-
-      const mockCtx = buildMockCtx();
-      mockCtx.model = { provider: 'openai', id: 'gpt-4o' };
-      mockCtx.sessionManager.getBranch = () => [
-        {
-          type: 'custom',
-          customType: 'router-state',
-          data: {
-            enabled: true,
-            selectedProfile: 'balanced',
-            pinByProfile: {},
-            thinkingByProfile: {},
-            timestamp: Date.now(),
-          },
-        },
-      ];
-
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      // Should notify about failure
-      expect(mockCtx.ui.notify).toHaveBeenCalledWith(
-        expect.stringContaining('Failed to restore router/balanced'),
-        'warning',
-      );
-
-      // routerEnabled should be set to false
-      expect(mockPi.appendEntry).toHaveBeenCalledWith(
-        'router-state',
-        expect.objectContaining({
-          enabled: false,
-        }),
-      );
-    });
-
-    it('should handle router model unavailable in registry', async () => {
-      routerExtension(mockPi);
-
-      const mockCtx = buildMockCtx();
-      // Registry returns undefined for router model
-      mockCtx.modelRegistry.find = vi.fn().mockReturnValue(undefined);
-      mockCtx.sessionManager.getBranch = () => [
-        {
-          type: 'custom',
-          customType: 'router-state',
-          data: {
-            enabled: true,
-            selectedProfile: 'balanced',
-            pinByProfile: {},
-            thinkingByProfile: {},
-            timestamp: Date.now(),
-          },
-        },
-      ];
-
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      // Should notify about unavailability
-      expect(mockCtx.ui.notify).toHaveBeenCalledWith(
-        expect.stringContaining('Unable to restore router/balanced'),
-        'warning',
-      );
-
-      // routerEnabled should be false
-      expect(mockPi.appendEntry).toHaveBeenCalledWith(
-        'router-state',
-        expect.objectContaining({
-          enabled: false,
-        }),
-      );
-    });
-
-    it('should migrate legacy pinTier field to pinByProfile', async () => {
-      routerExtension(mockPi);
-
-      const mockCtx = buildMockCtx();
-      mockCtx.sessionManager.getBranch = () => [
+      // 2. Restore from saved state with legacy pinTier while ctx.model is non-router
+      const restoreCtx = buildMockCtx();
+      restoreCtx.model = { provider: 'openai', id: 'gpt-4o' };
+      restoreCtx.sessionManager.getBranch = () => [
         {
           type: 'custom',
           customType: 'router-state',
@@ -580,131 +367,86 @@ describe('index.ts (orchestrator)', () => {
             pinTier: 'medium',
             pinByProfile: {},
             thinkingByProfile: {},
+            debugEnabled: true,
+            widgetEnabled: true,
+            accumulatedCost: 0.012,
             timestamp: Date.now(),
           },
         },
       ];
-
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      // Should persist with the legacy pinTier migrated into pinByProfile
-      expect(mockPi.appendEntry).toHaveBeenCalledWith(
+      await emit('session_start', restoreCtx);
+      expect(mockPi.setModel).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: 'router', id: 'balanced' }),
+      );
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
         'router-state',
         expect.objectContaining({
           pinByProfile: expect.objectContaining({ balanced: 'medium' }),
         }),
       );
+
+      // 3. setModel returning false disables router with warning
+      mockPi.setModel = vi.fn().mockResolvedValue(false);
+      await emit('session_start', restoreCtx);
+      expect(restoreCtx.ui.notify).toHaveBeenCalledWith(
+        expect.stringContaining('Failed to restore router/balanced'),
+        'warning',
+      );
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
+        'router-state',
+        expect.objectContaining({ enabled: false }),
+      );
+
+      // 4. Router model unavailable in registry disables router with warning
+      restoreCtx.modelRegistry.find = vi.fn().mockReturnValue(undefined);
+      await emit('session_start', restoreCtx);
+      expect(restoreCtx.ui.notify).toHaveBeenCalledWith(
+        expect.stringContaining('Unable to restore router/balanced'),
+        'warning',
+      );
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
+        'router-state',
+        expect.objectContaining({ enabled: false }),
+      );
     });
   });
 
-  describe('turn_end event', () => {
-    it('should persist state and update status but NOT restore model when router is not enabled', async () => {
+  describe('lifecycle, cost accounting, and cooldown integration', () => {
+    it('should deduplicate unchanged persistState snapshots, skip setModel on disabled turn_end, and guard ensureInitializedFromContext', async () => {
       routerExtension(mockPi);
 
-      const mockCtx = buildMockCtx();
-      // Set model to non-router
-      mockCtx.model = { provider: 'openai', id: 'gpt-4o' };
-
-      // Initialize via session_start with non-router model
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      // Clear mocks after initialization
-      mockPi.setModel.mockClear();
-      mockPi.appendEntry.mockClear();
-      mockCtx.ui.setStatus.mockClear();
-
-      // Trigger turn_end
-      const turnEndHandlers = eventListeners['turn_end'] || [];
-      for (const handler of turnEndHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      // Should NOT call setModel (router is not enabled)
-      expect(mockPi.setModel).not.toHaveBeenCalled();
-
-      // Should still update status
-      expect(mockCtx.ui.setStatus).toHaveBeenCalled();
-
-      // persistState is called, but snapshot deduplication may skip appendEntry
-      // since state hasn't changed since session_start. The key assertion is
-      // that setModel was NOT called (router is not enabled).
-    });
-  });
-
-  describe('persistState deduplication', () => {
-    it('should only call appendEntry once when state has not changed between turn_end calls', async () => {
-      routerExtension(mockPi);
-
-      const mockCtx = buildMockCtx();
-
-      // Initialize with router enabled (default: model is router/balanced)
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      // Select router model to ensure routerEnabled=true
-      const modelSelectHandlers = eventListeners['model_select'] || [];
-      for (const handler of modelSelectHandlers) {
-        await handler(
-          { model: { provider: 'router', id: 'balanced' } },
-          mockCtx,
-        );
-      }
-
-      // Clear mocks after initialization and model_select
-      mockPi.appendEntry.mockClear();
-
-      // Trigger turn_end — first call may persist if snapshot differs
-      const turnEndHandlers = eventListeners['turn_end'] || [];
-      for (const handler of turnEndHandlers) {
-        await handler({}, mockCtx);
-      }
-      const callsAfterFirst = mockPi.appendEntry.mock.calls.length;
-
-      // Trigger turn_end again — state is identical, snapshot dedup should skip
-      for (const handler of turnEndHandlers) {
-        await handler({}, mockCtx);
-      }
-      const callsAfterSecond = mockPi.appendEntry.mock.calls.length;
-
-      // No additional appendEntry calls on the second turn_end
-      expect(callsAfterSecond).toBe(callsAfterFirst);
-    });
-  });
-
-  describe('ensureInitializedFromContext', () => {
-    it('should initialize registry and context on first turn_start, but not overwrite on subsequent events', async () => {
-      routerExtension(mockPi);
-
+      // First turn_start initializes registry/cwd; second with different cwd does not overwrite
       const mockCtx1 = buildMockCtx();
       mockCtx1.cwd = '/mock/cwd1';
-
-      // Trigger turn_start event with mockCtx1
-      const turnStartHandlers = eventListeners['turn_start'] || [];
-      for (const handler of turnStartHandlers) {
-        await handler({}, mockCtx1);
-      }
-
-      // Should have reloaded config and updated status because registry was undefined
+      await emit('turn_start', mockCtx1);
       expect(mockCtx1.ui.setStatus).toHaveBeenCalled();
-      mockCtx1.ui.setStatus.mockClear();
 
-      // Trigger turn_start with a DIFFERENT CWD — should NOT reinitialize because
-      // registry is already set (guards against subagent overwriting parent state)
       const mockCtx2 = buildMockCtx();
       mockCtx2.cwd = '/mock/cwd2';
-      await turnStartHandlers[0]({}, mockCtx2);
+      await emit('turn_start', mockCtx2);
       expect(mockCtx2.ui.setStatus).not.toHaveBeenCalled();
+
+      // Disabled turn_end updates status without calling setModel
+      const disabledCtx = buildMockCtx();
+      disabledCtx.model = { provider: 'openai', id: 'gpt-4o' };
+      await emit('session_start', disabledCtx);
+      mockPi.setModel.mockClear();
+      disabledCtx.ui.setStatus.mockClear();
+      await emit('turn_end', disabledCtx);
+      expect(mockPi.setModel).not.toHaveBeenCalled();
+      expect(disabledCtx.ui.setStatus).toHaveBeenCalled();
+
+      // Consecutive identical turn_end calls deduplicate appendEntry
+      const enabledCtx = buildMockCtx();
+      await emit('session_start', enabledCtx);
+      mockPi.appendEntry.mockClear();
+      await emit('turn_end', enabledCtx);
+      const callsAfterFirst = mockPi.appendEntry.mock.calls.length;
+      await emit('turn_end', enabledCtx);
+      expect(mockPi.appendEntry.mock.calls.length).toBe(callsAfterFirst);
     });
 
-    it('should refresh router virtual model registration on turn_start when dynamic models (e.g. llama.cpp) are added after session_start', async () => {
+    it('should refresh virtual model registration on turn_start when dynamic models (e.g. llama.cpp) load after session_start', async () => {
       let dynamicModelLoaded = false;
       routerExtension(mockPi);
 
@@ -713,35 +455,17 @@ describe('index.ts (orchestrator)', () => {
         (provider: string, modelId: string) => {
           if (provider === 'openai' && modelId === 'gpt-4o') {
             return dynamicModelLoaded
-              ? createTestModel({
-                  provider,
-                  id: modelId,
-                  reasoning: true,
-                })
+              ? createTestModel({ provider, id: modelId, reasoning: true })
               : undefined;
           }
-          return createTestModel({
-            provider,
-            id: modelId,
-            reasoning: false,
-          });
+          return createTestModel({ provider, id: modelId, reasoning: false });
         },
       );
 
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
+      await emit('session_start', mockCtx);
       mockPi.registerVirtualModel.mockClear();
-
-      // Simulate dynamic model registration (e.g. via /llama command after session_start)
       dynamicModelLoaded = true;
-
-      const turnStartHandlers = eventListeners['turn_start'] || [];
-      for (const handler of turnStartHandlers) {
-        await handler({}, mockCtx);
-      }
+      await emit('turn_start', mockCtx);
 
       expect(mockPi.registerVirtualModel).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -752,150 +476,53 @@ describe('index.ts (orchestrator)', () => {
       );
     });
 
-    it('should accumulate assistant message cost on turn_end when router is enabled', async () => {
+    it('should accumulate turn, compaction, branch_summary, and out-of-turn pi.appendUsage costs without leaking non-router spend', async () => {
       routerExtension(mockPi);
       const mockCtx = buildMockCtx();
+      await emit('session_start', mockCtx);
 
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      mockPi.appendEntry.mockClear();
-
-      const turnEndHandlers = eventListeners['turn_end'] || [];
-      const assistantMessage = {
-        role: 'assistant',
-        usage: { cost: { total: 0.0042 } },
+      // 1. Assistant turn_end + third-party extension pi.appendUsage() (e.g. subagent) on branch
+      const subagentUsage = {
+        type: 'usage',
+        usage: { cost: { total: 0.005 } },
       };
-      for (const handler of turnEndHandlers) {
-        await handler({ message: assistantMessage }, mockCtx);
-      }
-
-      expect(mockPi.appendEntry).toHaveBeenCalledWith(
-        'router-state',
-        expect.objectContaining({
-          accumulatedCost: 0.0042,
-        }),
-      );
-    });
-
-    it('should accumulate compaction, branch_summary, and trailing usage costs when router is enabled', async () => {
-      routerExtension(mockPi);
-      const mockCtx = buildMockCtx();
-
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
+      mockCtx.sessionManager.getBranch = () => [subagentUsage];
       mockPi.appendEntry.mockClear();
-
-      // 1. Live compaction event adds compactionEntry cost
-      const compactHandlers = eventListeners['session_compact'] || [];
-      const compactionEntry = {
-        type: 'compaction',
-        usage: { cost: { total: 0.003 } },
-      };
-      for (const handler of compactHandlers) {
-        await handler({ compactionEntry }, mockCtx);
-      }
-
+      await emit('turn_end', mockCtx, {
+        message: { role: 'assistant', usage: { cost: { total: 0.0042 } } },
+      });
       expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
         'router-state',
         expect.objectContaining({
-          accumulatedCost: 0.003,
+          accumulatedCost: expect.closeTo(0.0092, 6),
         }),
       );
 
-      // 2. Tree navigation with a new branch_summary appended after the latest router-state
-      const preSnapshotMessage = {
-        type: 'message',
-        message: { role: 'assistant', usage: { cost: { total: 0.099 } } },
-      };
-      const branchSummaryEntry = {
-        type: 'branch_summary',
-        usage: { cost: { total: 0.002 } },
-      };
-      mockCtx.sessionManager.getBranch = () => [
-        preSnapshotMessage,
-        {
-          type: 'custom',
-          customType: 'router-state',
-          data: {
-            enabled: true,
-            selectedProfile: 'balanced',
-            pinByProfile: {},
-            thinkingByProfile: {},
-            accumulatedCost: 0.01,
-            timestamp: Date.now(),
-          },
-        },
-        branchSummaryEntry,
-      ];
-
-      mockPi.appendEntry.mockClear();
-      const treeHandlers = eventListeners['session_tree'] || [];
-      for (const handler of treeHandlers) {
-        await handler({ summaryEntry: branchSummaryEntry }, mockCtx);
-      }
-
-      // Should equal saved 0.01 + post-snapshot 0.002 (NOT pre-snapshot 0.099)
-      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
-        'router-state',
-        expect.objectContaining({
-          accumulatedCost: 0.012,
-        }),
-      );
-
-      // 3. Trailing out-of-turn usage entry (e.g. cache_warm) picked up on turn_start
+      // 2. Live compaction with preceding cache_warm UsageEntry does not bury cache_warm
       const cacheWarmUsage = {
         type: 'usage',
         usage: { cost: { total: 0.001 } },
       };
+      const compactionEntry = {
+        type: 'compaction',
+        usage: { cost: { total: 0.003 } },
+      };
       mockCtx.sessionManager.getBranch = () => [
-        {
-          type: 'custom',
-          customType: 'router-state',
-          data: {
-            enabled: true,
-            selectedProfile: 'balanced',
-            accumulatedCost: 0.012,
-            timestamp: Date.now(),
-          },
-        },
         cacheWarmUsage,
+        compactionEntry,
       ];
-
-      const turnStartHandlers = eventListeners['turn_start'] || [];
-      for (const handler of turnStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
       mockPi.appendEntry.mockClear();
-      const turnEndHandlers = eventListeners['turn_end'] || [];
-      for (const handler of turnEndHandlers) {
-        await handler({}, mockCtx);
-      }
-
+      await emit('session_compact', mockCtx, { compactionEntry });
       expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
         'router-state',
         expect.objectContaining({
-          accumulatedCost: expect.closeTo(0.013, 6),
+          accumulatedCost: expect.closeTo(0.0132, 6),
         }),
       );
-    });
 
-    it('should not leak non-router turn_end message costs after switching back to router', async () => {
-      routerExtension(mockPi);
-      const mockCtx = buildMockCtx();
+      // 3. Non-router turns and non-router UsageEntry items must not leak after switching back to router
       mockCtx.model = { provider: 'openai', id: 'gpt-4o' };
-
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
+      await emit('session_start', mockCtx);
       const nonRouterReply = {
         role: 'assistant' as const,
         content: [{ type: 'text' as const, text: 'hello' }],
@@ -919,29 +546,23 @@ describe('index.ts (orchestrator)', () => {
         stopReason: 'stop' as const,
         timestamp: Date.now(),
       };
+      const nonRouterSubagentUsage = {
+        type: 'usage',
+        usage: { cost: { total: 0.03 } },
+      };
+      mockCtx.sessionManager.getBranch = () => [nonRouterSubagentUsage];
+      await emit('turn_end', mockCtx, { message: nonRouterReply });
 
-      const turnEndHandlers = eventListeners['turn_end'] || [];
-      for (const handler of turnEndHandlers) {
-        await handler({ message: nonRouterReply }, mockCtx);
-      }
-
-      // Now switch to router/balanced and route a user request carrying nonRouterReply in messages
       mockCtx.model = { provider: 'router', id: 'balanced' };
-      const modelSelectHandlers = eventListeners['model_select'] || [];
-      for (const handler of modelSelectHandlers) {
-        await handler(
-          { model: { provider: 'router', id: 'balanced' } },
-          mockCtx,
-        );
-      }
+      await emit('model_select', mockCtx, {
+        model: { provider: 'router', id: 'balanced' },
+      });
 
       const vmDef = mockPi.registerVirtualModel.mock.lastCall?.[0];
-      expect(vmDef).toBeDefined();
-
       mockPi.appendEntry.mockClear();
       await vmDef!.route(
         {
-          model: { id: 'balanced', provider: 'router' } as Model<Api>,
+          model: createTestModel({ id: 'balanced', provider: 'router' }),
           thinkingLevel: 'medium',
           reason: 'user',
           messages: [
@@ -952,40 +573,24 @@ describe('index.ts (orchestrator)', () => {
         },
         mockCtx,
       );
-
       expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
         'router-state',
-        expect.objectContaining({
-          accumulatedCost: 0,
-        }),
+        expect.objectContaining({ accumulatedCost: 0 }),
       );
     });
 
-    it('should accurately re-tally post-snapshot turn costs and persist initial state after in-session /tree navigation', async () => {
+    it('should re-tally post-snapshot branch costs and attribute /tree branch_summary strictly by active model', async () => {
       routerExtension(mockPi);
       const mockCtx = buildMockCtx();
+      await emit('session_start', mockCtx);
 
-      // Start at an empty session -> persists initial empty snapshot
-      const sessionStartHandlers = eventListeners['session_start'] || [];
-      for (const handler of sessionStartHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      // Live turn completes -> turn_end marks liveReply counted in WeakSet
+      // 1. In-session /tree to an earlier assistant entry re-tallies its cost cleanly
       const liveReply = {
         role: 'assistant' as const,
         usage: { cost: { total: 0.05 } },
       };
-      const turnEndHandlers = eventListeners['turn_end'] || [];
-      for (const handler of turnEndHandlers) {
-        await handler({ message: liveReply }, mockCtx);
-      }
+      await emit('turn_end', mockCtx, { message: liveReply });
 
-      // 1. User navigates via /tree directly to the assistant entry (before the child router-state entry)
-      const assistantEntry = {
-        type: 'message',
-        message: liveReply,
-      };
       mockCtx.sessionManager.getBranch = () => [
         {
           type: 'custom',
@@ -1001,16 +606,10 @@ describe('index.ts (orchestrator)', () => {
           type: 'message',
           message: { role: 'user', content: 'hi', timestamp: 0 },
         },
-        assistantEntry,
+        { type: 'message', message: liveReply },
       ];
-
       mockPi.appendEntry.mockClear();
-      const treeHandlers = eventListeners['session_tree'] || [];
-      for (const handler of treeHandlers) {
-        await handler({}, mockCtx);
-      }
-
-      // Resetting countedObjects allows liveReply ($0.05) on the restored branch to add onto $0.01 -> $0.06
+      await emit('session_tree', mockCtx);
       expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
         'router-state',
         expect.objectContaining({
@@ -1018,20 +617,15 @@ describe('index.ts (orchestrator)', () => {
         }),
       );
 
-      // Subsequent turn_end referencing the already-counted liveReply must not double-count it
+      // Subsequent turn_end for already-counted liveReply must not double-count
       mockPi.appendEntry.mockClear();
-      for (const handler of turnEndHandlers) {
-        await handler({ message: liveReply }, mockCtx);
-      }
+      await emit('turn_end', mockCtx, { message: liveReply });
       expect(mockPi.appendEntry).not.toHaveBeenCalled();
 
-      // 2. Navigating back to an empty root must clear lastPersistedSnapshot so the fresh branch persists state
+      // 2. Empty root branch clears snapshot dedup and persists fresh state
       mockCtx.sessionManager.getBranch = () => [];
       mockPi.appendEntry.mockClear();
-      for (const handler of treeHandlers) {
-        await handler({}, mockCtx);
-      }
-
+      await emit('session_tree', mockCtx);
       expect(mockPi.appendEntry).toHaveBeenCalledWith(
         'router-state',
         expect.objectContaining({
@@ -1040,16 +634,90 @@ describe('index.ts (orchestrator)', () => {
           accumulatedCost: 0,
         }),
       );
+
+      // 3. Root-level /tree branch_summary counted when active model is router, ignored when non-router
+      const rootSummaryEntry = {
+        type: 'branch_summary',
+        usage: { cost: { total: 0.0045 } },
+      };
+      mockCtx.sessionManager.getBranch = () => [rootSummaryEntry];
+      mockPi.appendEntry.mockClear();
+      await emit('session_tree', mockCtx, { summaryEntry: rootSummaryEntry });
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
+        'router-state',
+        expect.objectContaining({
+          enabled: true,
+          accumulatedCost: expect.closeTo(0.0045, 6),
+        }),
+      );
+
+      // 4. Cross-boundary /tree onto saved enabled=false branch while active model is router/balanced
+      const routerSummary = {
+        type: 'branch_summary',
+        usage: { cost: { total: 0.0033 } },
+      };
+      mockCtx.sessionManager.getBranch = () => [
+        {
+          type: 'custom',
+          customType: 'router-state',
+          data: {
+            enabled: false,
+            selectedProfile: 'balanced',
+            accumulatedCost: 0.01,
+            timestamp: Date.now(),
+          },
+        },
+        {
+          type: 'message',
+          message: { role: 'assistant', usage: { cost: { total: 0.088 } } },
+        },
+        routerSummary,
+      ];
+      mockPi.appendEntry.mockClear();
+      await emit('session_tree', mockCtx, { summaryEntry: routerSummary });
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
+        'router-state',
+        expect.objectContaining({
+          enabled: true,
+          accumulatedCost: expect.closeTo(0.0133, 6),
+        }),
+      );
+
+      // 5. Cross-boundary /tree onto saved enabled=true branch while active model is non-router
+      mockCtx.model = { provider: 'openai', id: 'gpt-4o' };
+      const nonRouterSummary = {
+        type: 'branch_summary',
+        usage: { cost: { total: 0.0099 } },
+      };
+      mockCtx.sessionManager.getBranch = () => [
+        {
+          type: 'custom',
+          customType: 'router-state',
+          data: {
+            enabled: true,
+            selectedProfile: 'balanced',
+            accumulatedCost: 0.02,
+            timestamp: Date.now(),
+          },
+        },
+        nonRouterSummary,
+      ];
+      mockPi.appendEntry.mockClear();
+      await emit('session_tree', mockCtx, { summaryEntry: nonRouterSummary });
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
+        'router-state',
+        expect.objectContaining({
+          accumulatedCost: expect.closeTo(0.02, 6),
+        }),
+      );
     });
 
-    it('should track rate-limit Retry-After cooldowns via after_provider_response and clear them on 2xx recovery', async () => {
+    it('should track rate-limit cooldowns via after_provider_response, preserve inFlightModelRef across direct compaction, and clear on recovery/agent_end', async () => {
       routerExtension(mockPi);
       const mockCtx = buildMockCtx();
       mockCtx.modelRegistry.find = vi.fn((provider: string, modelId: string) =>
         createTestModel({ provider, id: modelId }),
       );
-
-      // Restore session with widget enabled
       mockCtx.sessionManager.getBranch = () => [
         {
           type: 'custom',
@@ -1062,80 +730,33 @@ describe('index.ts (orchestrator)', () => {
           },
         },
       ];
-      for (const handler of eventListeners['session_start'] || []) {
-        await handler({}, mockCtx);
-      }
+      await emit('session_start', mockCtx);
 
-      const registeredVm = mockPi.registerVirtualModel.mock.calls.at(-1)?.[0];
-      expect(registeredVm).toBeDefined();
-
-      // Route a planning turn -> dispatches openai/gpt-4o as inFlightModelRef
-      const route = await registeredVm!.route(
-        {
-          model: createTestModel({ provider: 'router', id: 'balanced' }),
-          thinkingLevel: 'high',
-          reason: 'user',
-          messages: [
-            {
-              role: 'user',
-              content: 'plan the architecture deeply',
-              timestamp: Date.now(),
-            },
-          ],
-        },
-        mockCtx,
-      );
-      expect(route.model.provider).toBe('openai');
-      expect(route.model.id).toBe('gpt-4o');
-
-      // Provider responds with HTTP 429 + Retry-After: 60
-      mockCtx.ui.setWidget.mockClear();
-      for (const handler of eventListeners['after_provider_response'] || []) {
-        await handler(
-          { status: 429, headers: { 'retry-after': '60' } },
+      const vm = mockPi.registerVirtualModel.mock.calls.at(-1)![0];
+      const routePlanning = () =>
+        vm.route(
+          {
+            model: createTestModel({ provider: 'router', id: 'balanced' }),
+            thinkingLevel: 'high',
+            reason: 'user',
+            messages: [
+              {
+                role: 'user',
+                content: 'plan the architecture deeply',
+                timestamp: Date.now(),
+              },
+            ],
+          },
           mockCtx,
         );
-      }
 
-      const cooldownWidget = mockCtx.ui.setWidget.mock.calls.at(-1)?.[1];
-      expect(cooldownWidget).toBeDefined();
-      expect(
-        cooldownWidget!.some((line) =>
-          line.includes('Cooldowns: openai/gpt-4o'),
-        ),
-      ).toBe(true);
-
-      // Provider subsequently succeeds with HTTP 200 -> clears cooldown
+      // 1. 429 sets cooldown; 200 clears cooldown
+      expect((await routePlanning()).model.id).toBe('gpt-4o');
       mockCtx.ui.setWidget.mockClear();
-      for (const handler of eventListeners['after_provider_response'] || []) {
-        await handler({ status: 200, headers: {} }, mockCtx);
-      }
-
-      const clearedWidget = mockCtx.ui.setWidget.mock.calls.at(-1)?.[1];
-      expect(clearedWidget).toBeDefined();
-      expect(clearedWidget!.some((line) => line.includes('Cooldowns:'))).toBe(
-        false,
-      );
-
-      // Simulate Google SDK retry: 429 error response followed by successful turn_end without HTTP 200 event
-      await registeredVm!.route(
-        {
-          model: createTestModel({ provider: 'router', id: 'balanced' }),
-          thinkingLevel: 'high',
-          reason: 'user',
-          messages: [
-            {
-              role: 'user',
-              content: 'plan the architecture deeply',
-              timestamp: Date.now(),
-            },
-          ],
-        },
-        mockCtx,
-      );
-      for (const handler of eventListeners['after_provider_response'] || []) {
-        await handler({ status: 429, headers: {} }, mockCtx);
-      }
+      await emit('after_provider_response', mockCtx, {
+        status: 429,
+        headers: { 'retry-after': '60' },
+      });
       expect(
         mockCtx.ui.setWidget.mock.calls
           .at(-1)?.[1]
@@ -1143,47 +764,40 @@ describe('index.ts (orchestrator)', () => {
       ).toBe(true);
 
       mockCtx.ui.setWidget.mockClear();
-      for (const handler of eventListeners['turn_end'] || []) {
-        await handler(
-          {
-            message: {
-              role: 'assistant',
-              provider: 'openai',
-              model: 'gpt-4o',
-              stopReason: 'stop',
-            },
-          },
-          mockCtx,
-        );
-      }
+      await emit('after_provider_response', mockCtx, {
+        status: 200,
+        headers: {},
+      });
       expect(
         mockCtx.ui.setWidget.mock.calls
           .at(-1)?.[1]
           ?.some((line) => line.includes('Cooldowns:')),
       ).toBe(false);
 
-      // Pre-request threshold auto-compaction inside prepareRequest:
-      // route(user) -> route(direct) -> session_compact -> after_provider_response(429)
-      // must preserve inFlightModelRef for the routed user turn rather than clobbering/clearing it
-      const preCompactRoute = await registeredVm!.route(
-        {
-          model: createTestModel({ provider: 'router', id: 'balanced' }),
-          thinkingLevel: 'high',
-          reason: 'user',
-          messages: [
-            {
-              role: 'user',
-              content: 'plan the architecture deeply',
-              timestamp: Date.now(),
-            },
-          ],
+      // 2. Successful turn_end clears cooldown even without HTTP 200 hook (e.g. Google SDK retry)
+      await routePlanning();
+      await emit('after_provider_response', mockCtx, {
+        status: 429,
+        headers: {},
+      });
+      mockCtx.ui.setWidget.mockClear();
+      await emit('turn_end', mockCtx, {
+        message: {
+          role: 'assistant',
+          provider: 'openai',
+          model: 'gpt-4o',
+          stopReason: 'stop',
         },
-        mockCtx,
-      );
-      expect(preCompactRoute.model.id).toBe('gpt-4o');
+      });
+      expect(
+        mockCtx.ui.setWidget.mock.calls
+          .at(-1)?.[1]
+          ?.some((line) => line.includes('Cooldowns:')),
+      ).toBe(false);
 
-      // Compaction summary routes as 'direct' (may pick medium gpt-4o-mini if no matching tier) and emits session_compact
-      await registeredVm!.route(
+      // 3. Pre-request threshold auto-compaction (route(direct) + session_compact) preserves inFlightModelRef
+      expect((await routePlanning()).model.id).toBe('gpt-4o');
+      await vm.route(
         {
           model: createTestModel({ provider: 'router', id: 'balanced' }),
           thinkingLevel: 'medium',
@@ -1192,33 +806,138 @@ describe('index.ts (orchestrator)', () => {
         },
         mockCtx,
       );
-      for (const handler of eventListeners['session_compact'] || []) {
-        await handler({ compactionEntry: { type: 'compaction' } }, mockCtx);
-      }
+      await emit('session_compact', mockCtx, {
+        compactionEntry: { type: 'compaction' },
+      });
 
-      // Now the routed turn request to openai/gpt-4o hits 429 -> cooldown MUST be recorded for openai/gpt-4o!
       mockCtx.ui.setWidget.mockClear();
-      for (const handler of eventListeners['after_provider_response'] || []) {
-        await handler(
-          { status: 429, headers: { 'retry-after': '45' } },
-          mockCtx,
-        );
-      }
+      await emit('after_provider_response', mockCtx, {
+        status: 429,
+        headers: { 'retry-after': '45' },
+      });
       expect(
         mockCtx.ui.setWidget.mock.calls
           .at(-1)?.[1]
           ?.some((line) => line.includes('Cooldowns: openai/gpt-4o (45s)')),
       ).toBe(true);
 
-      // agent_end clears inFlightModelRef defensively even if turn_end was skipped
-      for (const handler of eventListeners['agent_end'] || []) {
-        await handler({}, mockCtx);
-      }
+      // 4. agent_end clears stale inFlightModelRef
+      await emit('agent_end', mockCtx);
       mockCtx.ui.setWidget.mockClear();
-      for (const handler of eventListeners['after_provider_response'] || []) {
-        await handler({ status: 200, headers: {} }, mockCtx);
-      }
+      await emit('after_provider_response', mockCtx, {
+        status: 200,
+        headers: {},
+      });
       expect(mockCtx.ui.setWidget).not.toHaveBeenCalled();
+    });
+
+    it('should record classifier usage via pi.appendUsage without double-counting on subsequent turn_start branch sync', async () => {
+      mockClassifierModel = { model: 'auto' };
+      routerExtension(mockPi);
+
+      const branch: CustomSessionEntry[] = [];
+      mockPi.appendUsage = vi.fn((record: UsageRecord) => {
+        branch.push({ type: 'usage', usage: record.usage });
+      });
+
+      const baseCtx = buildMockCtx();
+      const mockCtx = {
+        ...baseCtx,
+        modelRegistry: {
+          ...baseCtx.modelRegistry,
+          find: vi.fn((provider: string, modelId: string) =>
+            createTestModel({ provider, id: modelId }),
+          ),
+          getAvailableOfType: vi.fn().mockResolvedValue([
+            {
+              type: 'classifier' as const,
+              id: 'jev-1.14',
+              name: 'Jev 1.14',
+              api: 'typesafe-system-one' as const,
+              provider: 'opencode-go',
+              baseUrl: 'https://opencode.ai/zen/go/v1',
+              input: ['text', 'image'] as ('text' | 'image')[],
+              contextWindow: 32768,
+              cost: { input: 0.042, output: 0, cacheRead: 0, cacheWrite: 0 },
+            },
+          ]),
+          classify: vi.fn().mockResolvedValue({
+            api: 'typesafe-system-one' as const,
+            provider: 'opencode-go',
+            model: 'jev-1.14',
+            stopReason: 'stop' as const,
+            timestamp: Date.now(),
+            usage: {
+              input: 300,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 301,
+              cost: {
+                input: 0.0005,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                total: 0.0005,
+              },
+            },
+            answers: {
+              tier: {
+                type: 'choice' as const,
+                choice: 'high',
+                probabilities: { high: 0.9, medium: 0.08, low: 0.02 },
+                confidence: 0.85,
+              },
+            },
+          }),
+        },
+        sessionManager: {
+          getBranch: () => branch,
+          getSessionId: () => 'sess_usage_1',
+        },
+      };
+
+      await emit('session_start', mockCtx);
+      const vmDef = mockPi.registerVirtualModel.mock.lastCall![0];
+      mockPi.appendEntry.mockClear();
+
+      const route = await vmDef.route(
+        {
+          model: createTestModel({ provider: 'router', id: 'balanced' }),
+          thinkingLevel: 'medium',
+          reason: 'user',
+          messages: [
+            { role: 'user', content: 'analyze tradeoffs', timestamp: 1 },
+          ],
+        },
+        mockCtx,
+      );
+
+      expect(route.model.id).toBe('gpt-4o');
+      expect(mockPi.appendUsage).toHaveBeenCalledTimes(1);
+      expect(mockPi.appendUsage).toHaveBeenCalledWith({
+        kind: 'router-classifier',
+        provider: 'opencode-go',
+        model: 'jev-1.14',
+        note: 'native',
+        usage: expect.objectContaining({
+          input: 300,
+          output: 1,
+          totalTokens: 301,
+          cost: expect.objectContaining({ total: 0.0005 }),
+        }),
+      });
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
+        'router-state',
+        expect.objectContaining({
+          accumulatedCost: expect.closeTo(0.0005, 8),
+        }),
+      );
+
+      mockPi.appendEntry.mockClear();
+      await emit('turn_start', mockCtx);
+      await emit('turn_end', mockCtx);
+      expect(mockPi.appendEntry).not.toHaveBeenCalled();
     });
   });
 });

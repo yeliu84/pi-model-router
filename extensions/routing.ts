@@ -2,10 +2,11 @@ import {
   type ClassifierApi,
   type ClassifierContext,
   type ClassifierModel,
+  type ClassifierOptions,
   type Context,
   type ImageContent,
   type Message,
-  type PiDecisionOptions,
+  type Usage,
 } from '@earendil-works/pi-ai';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
 import type {
@@ -19,6 +20,7 @@ import type {
   ClassifierDecisionResult,
   ClassifierCallOptions,
   CustomSessionEntry,
+  UsageRecord,
 } from './types';
 import {
   parseCanonicalModelRef,
@@ -182,6 +184,13 @@ export const countToolResults = (context: Context): number => {
     if (message.role === 'toolResult') count++;
   }
   return count;
+};
+
+const hasToolResults = (context: Context): boolean => {
+  for (let i = context.messages.length - 1; i >= 0; i--) {
+    if (context.messages[i].role === 'toolResult') return true;
+  }
+  return false;
 };
 
 export const countWords = (text: string): number => {
@@ -399,12 +408,6 @@ export const decideRouting = (
   isBudgetExceeded = false,
   userMessage?: Message,
 ): RoutingDecision => {
-  const prompt = getLastUserText(context, userMessage).toLowerCase();
-  const recentConversation = getRecentConversationText(context);
-  const toolResultCount = countToolResults(context);
-  const wordCount = countWords(prompt);
-  const multiLinePrompt = hasMinLines(prompt, 4);
-
   let phase: RouterPhase = previousDecision?.phase ?? 'implementation';
   let tier: RouterTier = 'medium';
   let reasoning = 'Defaulted to medium tier for general coding work.';
@@ -415,6 +418,8 @@ export const decideRouting = (
     tier = pinnedTier;
     reasoning = `Pinned to ${pinnedTier} tier via /router-pin.`;
   } else {
+    const prompt = getLastUserText(context, userMessage).toLowerCase();
+
     // Check custom rules first
     if (rules) {
       let highestTier: RouterTier | undefined;
@@ -447,6 +452,11 @@ export const decideRouting = (
     }
 
     if (!isRuleMatched) {
+      const wordCount = countWords(prompt);
+      const multiLinePrompt = hasMinLines(prompt, 4);
+      let cachedHasTools: boolean | undefined;
+      const hasTools = () => (cachedHasTools ??= hasToolResults(context));
+
       // Sticky phase adjustments
       const highThreshold = Math.max(
         40,
@@ -495,14 +505,14 @@ export const decideRouting = (
       } else if (
         containsAny(prompt, LOOKUP_KEYWORDS) &&
         wordCount <= 24 &&
-        toolResultCount === 0
+        !hasTools()
       ) {
         phase = 'lightweight';
         tier = 'low';
         reasoning = 'Detected a short read-only lookup request.';
       } else if (
         previousDecision?.phase === 'planning' &&
-        toolResultCount === 0 &&
+        !hasTools() &&
         wordCount > lowThreshold
       ) {
         phase = 'planning';
@@ -510,9 +520,9 @@ export const decideRouting = (
         reasoning =
           'Kept the planning-phase bias because the conversation still looks exploratory.';
       } else if (
-        toolResultCount > 0 ||
+        hasTools() ||
         previousDecision?.phase === 'implementation' ||
-        recentConversation.includes('plan:')
+        getRecentConversationText(context).includes('plan:')
       ) {
         phase = 'implementation';
         tier = 'medium';
@@ -594,6 +604,77 @@ export const selectClassifierImages = (
     .slice(0, MAX_CLASSIFIER_IMAGES);
 };
 
+const parseNonNegativeNumber = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+
+export const normalizeClassifierUsage = (raw: unknown): Usage | undefined => {
+  if (!isObjectRecord(raw)) return undefined;
+  const input = parseNonNegativeNumber(raw.input) ?? 0;
+  const output = parseNonNegativeNumber(raw.output) ?? 0;
+  const cacheRead = parseNonNegativeNumber(raw.cacheRead) ?? 0;
+  const cacheWrite = parseNonNegativeNumber(raw.cacheWrite) ?? 0;
+  const tokenSum = input + output + cacheRead + cacheWrite;
+  const totalTokens = parseNonNegativeNumber(raw.totalTokens) ?? tokenSum;
+  const rawCost = isObjectRecord(raw.cost) ? raw.cost : undefined;
+  const costInput = parseNonNegativeNumber(rawCost?.input) ?? 0;
+  const costOutput = parseNonNegativeNumber(rawCost?.output) ?? 0;
+  const costCacheRead = parseNonNegativeNumber(rawCost?.cacheRead) ?? 0;
+  const costCacheWrite = parseNonNegativeNumber(rawCost?.cacheWrite) ?? 0;
+  const costTotal =
+    parseNonNegativeNumber(rawCost?.total) ??
+    costInput + costOutput + costCacheRead + costCacheWrite;
+
+  if (tokenSum === 0 && totalTokens === 0 && costTotal === 0) {
+    return undefined;
+  }
+
+  const cacheWrite1h = parseNonNegativeNumber(raw.cacheWrite1h);
+  const reasoning = parseNonNegativeNumber(raw.reasoning);
+  const imageOutput = parseNonNegativeNumber(raw.imageOutput);
+
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    ...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(imageOutput !== undefined ? { imageOutput } : {}),
+    totalTokens,
+    cost: {
+      input: costInput,
+      output: costOutput,
+      cacheRead: costCacheRead,
+      cacheWrite: costCacheWrite,
+      total: costTotal,
+      ...(typeof rawCost?.totalFromProvider === 'boolean'
+        ? { totalFromProvider: rawCost.totalFromProvider }
+        : {}),
+    },
+  };
+};
+
+const emitClassifierUsage = (
+  onUsage: ((record: UsageRecord) => void) | undefined,
+  provider: string,
+  model: string,
+  rawUsage: unknown,
+  note: string,
+): number => {
+  const usage = normalizeClassifierUsage(rawUsage);
+  if (!usage) return 0;
+  onUsage?.({
+    kind: 'router-classifier',
+    provider,
+    model,
+    usage,
+    note,
+  });
+  return usage.cost.total;
+};
+
 const normalizeClassifierCallOptions = (
   signalOrOptions?: AbortSignal | ClassifierCallOptions,
 ): ClassifierCallOptions => {
@@ -613,12 +694,21 @@ export const runNativeClassifier = async (
   signalOrOptions?: AbortSignal | ClassifierCallOptions,
 ): Promise<ClassifierDecisionResult | undefined> => {
   if (!modelRegistry.classify) return undefined;
-  const { signal, sessionId, userMessage } =
+  const { signal, sessionId, userMessage, onUsage } =
     normalizeClassifierCallOptions(signalOrOptions);
   if (signal?.aborted) return undefined;
 
   const promptText = getLastUserText(context, userMessage);
   const rawUserImages = extractLastUserImages(context, userMessage);
+
+  const pickClassifierCandidate = (
+    candidates: readonly ClassifierModel<ClassifierApi>[],
+  ): ClassifierModel<ClassifierApi> | undefined =>
+    (rawUserImages.length > 0
+      ? candidates.find(
+          (m) => selectClassifierImages(m, rawUserImages).length > 0,
+        )
+      : undefined) ?? candidates[0];
 
   let classifierModel: ClassifierModel<ClassifierApi> | undefined;
   let fallbackClassifierModel: ClassifierModel<ClassifierApi> | undefined;
@@ -630,15 +720,10 @@ export const runNativeClassifier = async (
       signal ? { signal } : undefined,
     );
     if (signal?.aborted) return undefined;
-    classifierModel =
-      (rawUserImages.length > 0
-        ? available.find(
-            (m) => selectClassifierImages(m, rawUserImages).length > 0,
-          )
-        : undefined) ?? available[0];
+    classifierModel = pickClassifierCandidate(available);
     if (classifierModel) {
-      fallbackClassifierModel = available.find(
-        (m) => m.provider !== classifierModel!.provider,
+      fallbackClassifierModel = pickClassifierCandidate(
+        available.filter((m) => m.provider !== classifierModel!.provider),
       );
     }
   } else {
@@ -669,7 +754,7 @@ export const runNativeClassifier = async (
     },
   };
 
-  const options: PiDecisionOptions | undefined =
+  const options: ClassifierOptions | undefined =
     signal || sessionId
       ? {
           ...(signal ? { signal } : {}),
@@ -689,7 +774,13 @@ export const runNativeClassifier = async (
         : baseContext,
       options,
     );
-    totalCost += candidateResult.usage?.cost?.total ?? 0;
+    totalCost += emitClassifierUsage(
+      onUsage,
+      candidate.provider,
+      candidate.id,
+      candidateResult.usage,
+      'native',
+    );
 
     // Retry text-only if image classification failed (e.g. experimental endpoint or proxy rejection)
     if (
@@ -703,7 +794,13 @@ export const runNativeClassifier = async (
         baseContext,
         options,
       );
-      totalCost += candidateResult.usage?.cost?.total ?? 0;
+      totalCost += emitClassifierUsage(
+        onUsage,
+        candidate.provider,
+        candidate.id,
+        candidateResult.usage,
+        'native',
+      );
     }
     return candidateResult;
   };
@@ -773,7 +870,7 @@ export const runClassifier = async (
   try {
     const callOptions = normalizeClassifierCallOptions(signalOrOptions);
     if (callOptions.signal?.aborted) return undefined;
-    // 1. Prefer Pi's native decision/classifier models (Jev, Radius, Copilot GPT-6 Luna Decisions & Microsoft Decision, Clef, OpenAI GPT-6 Luna, llama.cpp classifiers)
+    // 1. Prefer Pi's native decision/classifier models (Jev, Radius, Copilot GPT-6 Luna Decisions & Microsoft Decision, OpenCode Zen/Go, Baseten, Clef, OpenAI GPT-6 Luna, OpenRouter System One, llama.cpp classifiers)
     const nativeResult = await runNativeClassifier(
       classifierModelRef,
       modelRegistry,
@@ -833,26 +930,32 @@ ${currentPhase === 'implementation' ? 'Consider that the conversation is current
     });
 
     let fullText = '';
-    let streamCost: number | undefined;
+    let streamUsage: unknown;
     for await (const event of stream) {
       if (event.type === 'text_delta') {
         fullText += event.delta;
       } else if (event.type === 'done') {
-        streamCost = event.message.usage?.cost?.total;
+        streamUsage = event.message.usage;
+      } else if (event.type === 'error') {
+        streamUsage = event.error.usage;
       }
     }
+    const streamCost = emitClassifierUsage(
+      callOptions.onUsage,
+      model.provider,
+      model.id,
+      streamUsage,
+      'llm',
+    );
+    if (callOptions.signal?.aborted) return undefined;
 
     const lines = fullText.trim().split('\n');
-    const tierLine = lines.find((l) =>
-      l.replace(/[*_`]/g, '').trimStart().toLowerCase().startsWith('tier:'),
-    );
-    const reasoningLine = lines.find((l) =>
-      l
-        .replace(/[*_`]/g, '')
-        .trimStart()
-        .toLowerCase()
-        .startsWith('reasoning:'),
-    );
+    const findField = (label: string) =>
+      lines.find((l) =>
+        l.replace(/[*_`]/g, '').trimStart().toLowerCase().startsWith(label),
+      );
+    const tierLine = findField('tier:');
+    const reasoningLine = findField('reasoning:');
 
     if (tierLine) {
       const tierColonIdx = tierLine.indexOf(':');
@@ -870,9 +973,7 @@ ${currentPhase === 'implementation' ? 'Consider that the conversation is current
         return {
           tier: tierValue,
           reasoning: parsedReasoning || 'Classifier decision.',
-          ...(typeof streamCost === 'number' && streamCost > 0
-            ? { cost: streamCost }
-            : {}),
+          ...(streamCost > 0 ? { cost: streamCost } : {}),
         };
       }
     }

@@ -382,29 +382,11 @@ describe('config.ts', () => {
       expect(cw).toBe(60000);
       expect(mot).toBe(4000);
     });
-  });
 
-  describe('resolveContextWindow and resolveMaxTokens – additional coverage', () => {
-    it('should return default when tier is missing from profile', () => {
-      const profile: RouterProfile = {
-        high: {
-          model: 'openai/gpt-4o',
-          resolvedContextWindow: 60000,
-          resolvedMaxTokens: 4000,
-        },
-      };
+    it('should handle missing tiers, empty registry entries, and unparseable model refs', () => {
       expect(resolveContextWindow('low', profile, undefined)).toBe(128_000);
       expect(resolveMaxTokens('low', profile, undefined)).toBe(16_384);
-    });
 
-    it('should fall back to resolvedContextWindow/MaxTokens when registry model has no values', () => {
-      const profile: RouterProfile = {
-        high: {
-          model: 'openai/gpt-4o',
-          resolvedContextWindow: 60000,
-          resolvedMaxTokens: 4000,
-        },
-      };
       const registryNoValues: RouterModelCapabilityLookup = {
         find: () => ({}),
       };
@@ -412,24 +394,24 @@ describe('config.ts', () => {
         60000,
       );
       expect(resolveMaxTokens('high', profile, registryNoValues)).toBe(4000);
-    });
 
-    it('should catch parseCanonicalModelRef errors and return resolved values', () => {
-      const profile: RouterProfile = {
+      const invalidRefProfile: RouterProfile = {
         high: {
           model: 'invalid-no-slash',
           resolvedContextWindow: 50000,
           resolvedMaxTokens: 3000,
         },
       };
-      const registryWithFind: RouterModelCapabilityLookup = {
-        find: () => ({ contextWindow: 99999, maxTokens: 8888 }),
-      };
-      // parseCanonicalModelRef will throw for 'invalid-no-slash', so it falls through to resolved values
-      expect(resolveContextWindow('high', profile, registryWithFind)).toBe(
-        50000,
-      );
-      expect(resolveMaxTokens('high', profile, registryWithFind)).toBe(3000);
+      expect(
+        resolveContextWindow('high', invalidRefProfile, {
+          find: () => ({ contextWindow: 99999, maxTokens: 8888 }),
+        }),
+      ).toBe(50000);
+      expect(
+        resolveMaxTokens('high', invalidRefProfile, {
+          find: () => ({ contextWindow: 99999, maxTokens: 8888 }),
+        }),
+      ).toBe(3000);
     });
   });
 
@@ -547,6 +529,40 @@ describe('config.ts', () => {
         'medium',
         'high',
       ]);
+    });
+
+    it('should not inherit primary model thinkingLevelMap or tier overrides onto a fallback targetModel without thinkingLevelMap', () => {
+      const profile: RouterProfile = {
+        high: {
+          model: 'openai/gpt-6.2-astra',
+          resolvedThinkingLevels: ['xhigh', 'max'],
+        },
+      };
+      const registry: RouterModelCapabilityLookup = {
+        find: (provider, modelId) =>
+          provider === 'openai' && modelId === 'gpt-6.2-astra'
+            ? {
+                reasoning: true,
+                thinkingLevelMap: {
+                  off: null,
+                  minimal: null,
+                  low: 'low',
+                  medium: 'medium',
+                  high: 'high',
+                  xhigh: 'xhigh',
+                  max: 'max',
+                },
+              }
+            : undefined,
+      };
+      const fallbackTarget = {
+        provider: 'custom',
+        id: 'reasoner-v1',
+        reasoning: true,
+      };
+      expect(
+        resolveThinkingLevels('high', profile, registry, fallbackTarget),
+      ).toEqual(['minimal', 'low', 'medium', 'high']);
     });
   });
 

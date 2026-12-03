@@ -11,6 +11,7 @@ import {
   type RouterTier,
   type CustomSessionEntry,
   type ModelCooldownEntry,
+  type UsageRecord,
 } from './types';
 import {
   loadRouterConfig,
@@ -31,6 +32,7 @@ import {
   registerRouterProvider,
   markMessageCostCounted,
   extractUncountedMessageCost,
+  extractTrailingBranchUsageCost,
   resetCountedMessageCosts,
   applyProviderResponseCooldown,
 } from './provider';
@@ -65,6 +67,12 @@ const routerExtension = <
   let isInternalModelSwitch = false;
   let internalThinkingChangeDepth = 0;
 
+  const scheduleThinkingEchoRelease = () => {
+    setTimeout(() => {
+      internalThinkingChangeDepth--;
+    }, 0);
+  };
+
   const setModelInternally = async (
     model: NonNullable<ExtensionContext['model']>,
     ctx: TCtx,
@@ -73,6 +81,7 @@ const routerExtension = <
       return true;
     }
     isInternalModelSwitch = true;
+    internalThinkingChangeDepth++;
     try {
       return await pi.setModel(model);
     } catch {
@@ -80,6 +89,7 @@ const routerExtension = <
       return false;
     } finally {
       isInternalModelSwitch = false;
+      scheduleThinkingEchoRelease();
     }
   };
 
@@ -91,9 +101,7 @@ const routerExtension = <
     } catch {
       // Extension context may be stale after session teardown.
     } finally {
-      setTimeout(() => {
-        internalThinkingChangeDepth--;
-      }, 0);
+      scheduleThinkingEchoRelease();
     }
   };
 
@@ -124,15 +132,23 @@ const routerExtension = <
     }
   };
 
+  const recordClassifierUsage = (record: UsageRecord) => {
+    // Count once and mark record.usage in WeakSet before appending so trailing
+    // branch scans never double-count the appended UsageEntry.
+    recordUsageCost({ type: 'usage', usage: record.usage });
+    try {
+      pi.appendUsage?.(record);
+    } catch {
+      // Extension context may be stale after session teardown.
+    }
+  };
+
   const syncTrailingBranchUsage = (ctx: TCtx) => {
-    const entries = ctx.sessionManager?.getBranch?.();
-    if (!entries) return;
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const entry = entries[i];
-      if (entry.type === 'custom' && entry.customType === 'router-state') {
-        break;
-      }
-      recordUsageCost(entry);
+    const cost = extractTrailingBranchUsageCost(
+      ctx.sessionManager?.getBranch?.(),
+    );
+    if (state.routerEnabled) {
+      state.accumulatedCost += cost;
     }
   };
 
@@ -167,6 +183,7 @@ const routerExtension = <
   const actions = {
     persistState,
     recordDebugDecision,
+    recordClassifierUsage,
     getThinkingOverride,
     syncPiThinkingLevel,
     syncTrailingUsage: (ctx: TCtx) => {
@@ -255,6 +272,9 @@ const routerExtension = <
         ctx.ui.notify(`Failed to switch to router/${profileName}`, 'error');
         return false;
       }
+      // Drain trailing branch usage under the previous enabled state so non-router
+      // entries never leak into router spend when enabling the router.
+      syncTrailingBranchUsage(ctx);
       state.selectedProfile = profileName;
       state.routerEnabled = true;
       persistState();
@@ -268,7 +288,10 @@ const routerExtension = <
 
   actions.reloadConfig();
 
-  const restoreStateFromSession = async (ctx: TCtx) => {
+  const restoreStateFromSession = async (
+    ctx: TCtx,
+    freshSummaryEntry?: unknown,
+  ) => {
     state.lastExtensionContext = ctx;
     state.currentModelRegistry = ctx.modelRegistry;
     state.currentCwd = ctx.cwd;
@@ -337,11 +360,18 @@ const routerExtension = <
       state.lastDecision = savedState.lastDecision;
     }
 
+    const summaryGeneratedByRouter = ctx.model?.provider === 'router';
     for (let i = 0; i < entries.length; i++) {
-      if (lastRouterStateIndex >= 0 && i > lastRouterStateIndex) {
-        recordUsageCost(entries[i]);
+      const entry = entries[i];
+      if (freshSummaryEntry !== undefined && entry === freshSummaryEntry) {
+        const cost = extractUncountedMessageCost(entry);
+        if (summaryGeneratedByRouter) {
+          state.accumulatedCost += cost;
+        }
+      } else if (lastRouterStateIndex >= 0 && i > lastRouterStateIndex) {
+        recordUsageCost(entry);
       } else {
-        markMessageCostCounted(entries[i]);
+        markMessageCostCounted(entry);
       }
     }
 
@@ -391,8 +421,9 @@ const routerExtension = <
     }
   });
 
-  pi.on('session_tree', async (_event, ctx) => {
-    await restoreStateFromSession(ctx);
+  pi.on('session_tree', async (event, ctx) => {
+    const summaryEntry = isObjectRecord(event) ? event.summaryEntry : undefined;
+    await restoreStateFromSession(ctx, summaryEntry);
   });
 
   // Eagerly initialize the model registry from any event that provides
@@ -414,6 +445,7 @@ const routerExtension = <
   const handleUsageEvent = async (event: unknown, ctx: TCtx) => {
     ensureInitializedFromContext(ctx);
     recordUsageCost(event);
+    syncTrailingBranchUsage(ctx);
     persistState();
     actions.updateStatus(ctx);
   };
@@ -437,6 +469,7 @@ const routerExtension = <
   pi.on('model_select', async (event, ctx) => {
     ensureInitializedFromContext(ctx);
     if (!isInitialized || isInternalModelSwitch) return;
+    syncTrailingBranchUsage(ctx);
     if (event.model.provider === 'router') {
       const profileName = resolveProfileName(
         state.currentConfig,
@@ -447,6 +480,10 @@ const routerExtension = <
         return;
       }
 
+      // Pi emits thinking_level_select right before model_select on model switches;
+      // suppress any delayed echo on this tick so switching profiles doesn't overwrite overrides.
+      internalThinkingChangeDepth++;
+      scheduleThinkingEchoRelease();
       state.routerEnabled = true;
       state.selectedProfile = profileName;
     } else {
@@ -501,6 +538,7 @@ const routerExtension = <
 
     // User changed pi's thinking level (e.g. via shift+tab).
     // Apply as an all-tier thinking override for the active router profile.
+    syncTrailingBranchUsage(ctx);
     applyThinkingOverride(
       state.thinkingByProfile,
       state.selectedProfile,

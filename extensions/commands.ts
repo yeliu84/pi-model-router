@@ -107,72 +107,51 @@ export const registerCommands = <
     return items.length > 0 ? items : null;
   };
 
-  const getPinCompletions = (args: string[]): AutocompleteItem[] | null => {
-    // pin <tier|auto>
-    if (args.length <= 1) {
-      const token = args[0] ?? '';
-      const items = ROUTER_PIN_VALUES.filter((value) =>
-        value.startsWith(token),
-      ).map((value) => ({
-        value,
+  const completeStaticValues = (
+    subcommand: string,
+    values: readonly string[],
+    prefix: string,
+    describe: (value: string) => string,
+  ): AutocompleteItem[] | null => {
+    const items = values
+      .filter((value) => value.startsWith(prefix))
+      .map((value) => ({
+        value: `${subcommand} ${value}`,
         label: value,
-        description:
-          value === 'auto'
-            ? 'Restore auto-routing (clear pin) for the active profile'
-            : `Pin active profile to ${value} tier`,
+        description: describe(value),
       }));
-      return items.length > 0 ? items : null;
-    }
-    return null;
+    return items.length > 0 ? items : null;
   };
 
   const getThinkingCompletions = (
     args: string[],
   ): AutocompleteItem[] | null => {
     // thinking [tier] <level|auto>
-    const tierValues = [...ROUTER_TIERS];
     const levelValues = ['auto', ...THINKING_LEVELS];
 
     if (args.length <= 1) {
-      const token = args[0] ?? '';
-      return [
-        ...levelValues
-          .filter((v) => v.startsWith(token))
-          .map((v) => ({
-            value: v,
-            label: v,
-            description:
-              v === 'auto'
-                ? 'Restore default thinking level'
-                : `Set thinking level to ${v}`,
-          })),
-        ...tierValues
-          .filter((v) => v.startsWith(token))
-          .map((v) => ({
-            value: v,
-            label: v,
-            description: `Override thinking for ${v} tier`,
-          })),
-      ];
+      const token = (args[0] ?? '').toLowerCase();
+      return completeStaticValues('thinking', levelValues, token, (v) =>
+        v === 'auto'
+          ? 'Restore default thinking level'
+          : isRouterTier(v)
+            ? `Set thinking to ${v}, or override ${v} tier`
+            : `Set thinking level to ${v}`,
+      );
     }
 
-    if (levelValues.includes(args[0])) {
-      return null;
-    }
-
-    if ((tierValues as string[]).includes(args[0])) {
+    if (args.length === 2 && (isRouterTier(args[0]) || args[0] === 'all')) {
       const tier = args[0];
-      const levelPrefix = args[1] ?? '';
-      return levelValues
-        .filter((v) => v.startsWith(levelPrefix))
-        .map((v) => ({
-          value: `${tier} ${v}`,
-          label: `${tier} ${v}`,
-          description:
-            v === 'auto'
-              ? `Restore default thinking level for ${tier} tier`
-              : `Set thinking level to ${v} for ${tier} tier`,
-        }));
+      const levelPrefix = (args[1] ?? '').toLowerCase();
+      return completeStaticValues(
+        `thinking ${tier}`,
+        levelValues,
+        levelPrefix,
+        (v) =>
+          v === 'auto'
+            ? `Restore default thinking level for ${tier} tier`
+            : `Set thinking level to ${v} for ${tier} tier`,
+      );
     }
 
     return null;
@@ -292,7 +271,7 @@ export const registerCommands = <
       return;
     }
 
-    let pinValue = args[0];
+    let pinValue = args[0]?.toLowerCase();
     if (!pinValue) {
       const currentPin = state.pinnedTierByProfile[currentProfile] ?? 'auto';
       const interactive = await promptInteractiveChoice(
@@ -375,19 +354,20 @@ export const registerCommands = <
       return;
     }
 
-    const tierArg = args.length === 1 ? 'all' : args[0];
+    const tierArg = args.length === 1 ? 'all' : args[0].toLowerCase();
     if (tierArg !== 'all' && !isRouterTier(tierArg)) {
       ctx.ui.notify(
-        `Invalid tier: ${tierArg}. Use high, medium, or low.`,
+        `Invalid tier: ${args[0]}. Use high, medium, or low.`,
         'error',
       );
       return;
     }
     const tier: RouterTier | 'all' = tierArg;
-    const levelValue = args.length === 1 ? args[0] : args[1];
+    const rawLevelArg = args.length === 1 ? args[0] : args[1];
+    const levelValue = rawLevelArg.toLowerCase();
     if (levelValue !== 'auto' && !isThinkingLevel(levelValue)) {
       ctx.ui.notify(
-        `Invalid thinking level: ${levelValue}. Use auto or: ${THINKING_LEVELS.join(', ')}`,
+        `Invalid thinking level: ${rawLevelArg}. Use auto or: ${THINKING_LEVELS.join(', ')}`,
         'error',
       );
       return;
@@ -403,7 +383,17 @@ export const registerCommands = <
 
     actions.persistState();
     actions.updateStatus(ctx);
-    actions.syncPiThinkingLevel(nextLevel ?? state.lastDecision?.thinking);
+    const activeDecision =
+      state.lastDecision?.profile === currentProfile
+        ? state.lastDecision
+        : undefined;
+    if (tier === 'all' || !activeDecision || activeDecision.tier === tier) {
+      const restoredLevel = activeDecision
+        ? (state.currentConfig.profiles[currentProfile]?.[activeDecision.tier]
+            ?.thinking ?? activeDecision.tier)
+        : undefined;
+      actions.syncPiThinkingLevel(nextLevel ?? restoredLevel);
+    }
     notifyUnsupportedThinking(
       ctx,
       state.currentConfig.profiles[currentProfile],
@@ -503,7 +493,12 @@ export const registerCommands = <
     const cmd = args[0]?.toLowerCase();
     if (cmd === 'on') state.widgetEnabled = true;
     else if (cmd === 'off') state.widgetEnabled = false;
-    else state.widgetEnabled = !state.widgetEnabled;
+    else if (cmd === undefined || cmd === 'toggle')
+      state.widgetEnabled = !state.widgetEnabled;
+    else {
+      ctx.ui.notify('Usage: /router widget <on|off|toggle>', 'error');
+      return;
+    }
     actions.persistState();
     actions.updateStatus(ctx);
     ctx.ui.notify(
@@ -534,8 +529,11 @@ export const registerCommands = <
         ctx.ui.notify(`Recent Routing Decisions:\n${history}`, 'info');
       }
       return;
-    } else {
+    } else if (cmd === undefined || cmd === 'toggle') {
       state.debugEnabled = !state.debugEnabled;
+    } else {
+      ctx.ui.notify('Usage: /router debug <on|off|show|clear>', 'error');
+      return;
     }
     actions.persistState();
     ctx.ui.notify(
@@ -580,6 +578,7 @@ export const registerCommands = <
 
       switch (subcommand) {
         case 'profile': {
+          if (subArgs.length > 1) return null;
           const profilePrefix = subArgs[0] ?? '';
           const items = profileNames(state.currentConfig)
             .filter((name) => name.startsWith(profilePrefix))
@@ -590,59 +589,47 @@ export const registerCommands = <
             }));
           return items.length > 0 ? items : null;
         }
-        case 'pin': {
-          const completions = getPinCompletions(subArgs);
-          return (
-            completions?.map((c) => ({
-              ...c,
-              value: `pin ${c.value}`,
-              description: c.description ?? `Pin routing to ${c.label}`,
-            })) ?? null
-          );
-        }
-        case 'thinking': {
-          const completions = getThinkingCompletions(subArgs);
-          return (
-            completions?.map((c) => ({
-              ...c,
-              value: `thinking ${c.value}`,
-              description: c.description ?? `Set thinking level to ${c.label}`,
-            })) ?? null
-          );
-        }
-        case 'fix': {
-          const fixPrefix = (subArgs[0] ?? '').toLowerCase();
-          const items = ROUTER_TIERS.filter((t) => t.startsWith(fixPrefix)).map(
-            (t) => ({
-              value: `fix ${t}`,
-              label: t,
-              description: `Correct decision and pin to ${t} tier`,
-            }),
-          );
-          return items.length > 0 ? items : null;
-        }
-        case 'widget': {
-          const widgetPrefix = subArgs[0] ?? '';
-          const items = WIDGET_MODES.filter((v) =>
-            v.startsWith(widgetPrefix),
-          ).map((v) => ({
-            value: `widget ${v}`,
-            label: v,
-            description: `Set widget to ${v}`,
-          }));
-          return items.length > 0 ? items : null;
-        }
-        case 'debug': {
-          const debugPrefix = subArgs[0] ?? '';
-          const items = DEBUG_MODES.filter((v) =>
-            v.startsWith(debugPrefix),
-          ).map((v) => ({
-            value: `debug ${v}`,
-            label: v,
-            description: `Router debug: ${v}`,
-          }));
-          return items.length > 0 ? items : null;
-        }
+        case 'pin':
+          return subArgs.length <= 1
+            ? completeStaticValues(
+                'pin',
+                ROUTER_PIN_VALUES,
+                (subArgs[0] ?? '').toLowerCase(),
+                (v) =>
+                  v === 'auto'
+                    ? 'Restore auto-routing (clear pin) for the active profile'
+                    : `Pin active profile to ${v} tier`,
+              )
+            : null;
+        case 'thinking':
+          return getThinkingCompletions(subArgs);
+        case 'fix':
+          return subArgs.length <= 1
+            ? completeStaticValues(
+                'fix',
+                ROUTER_TIERS,
+                (subArgs[0] ?? '').toLowerCase(),
+                (t) => `Correct decision and pin to ${t} tier`,
+              )
+            : null;
+        case 'widget':
+          return subArgs.length <= 1
+            ? completeStaticValues(
+                'widget',
+                WIDGET_MODES,
+                (subArgs[0] ?? '').toLowerCase(),
+                (v) => `Set widget to ${v}`,
+              )
+            : null;
+        case 'debug':
+          return subArgs.length <= 1
+            ? completeStaticValues(
+                'debug',
+                DEBUG_MODES,
+                (subArgs[0] ?? '').toLowerCase(),
+                (v) => `Router debug: ${v}`,
+              )
+            : null;
       }
 
       return null;
@@ -714,11 +701,12 @@ export const registerCommands = <
                 );
                 return;
               }
-              await actions.switchToRouterProfile(subcommand, ctx);
-              ctx.ui.notify(
-                `Router enabled with profile: ${state.selectedProfile}`,
-                'info',
-              );
+              if (await actions.switchToRouterProfile(subcommand, ctx)) {
+                ctx.ui.notify(
+                  `Router enabled with profile: ${state.selectedProfile}`,
+                  'info',
+                );
+              }
             } else {
               ctx.ui.notify(
                 `Unknown router subcommand: ${subcommand}. Try /router help`,

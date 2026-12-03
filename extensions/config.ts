@@ -586,17 +586,22 @@ export const resolveThinkingLevels = (
   profile: RouterProfile,
   modelRegistry?: RouterModelCapabilityLookup,
   targetModel?: {
+    provider?: string;
+    id?: string;
     reasoning?: boolean;
     thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null>>;
   },
 ): ThinkingLevel[] | undefined => {
   const tierConfig = profile[tier];
-  const registryModel =
-    (targetModel?.thinkingLevelMap || targetModel?.reasoning === false
-      ? targetModel
-      : undefined) ?? findTierModel(tierConfig, modelRegistry);
+  const registryModel = targetModel ?? findTierModel(tierConfig, modelRegistry);
   if (registryModel?.reasoning === false) return [];
-  if (registryModel?.thinkingLevelMap) {
+  const isFallbackTarget = Boolean(
+    targetModel?.provider &&
+    targetModel.id &&
+    tierConfig?.model &&
+    `${targetModel.provider}/${targetModel.id}` !== tierConfig.model,
+  );
+  if (registryModel && (registryModel.thinkingLevelMap || isFallbackTarget)) {
     return getSupportedThinkingLevels({
       reasoning: true,
       ...registryModel,

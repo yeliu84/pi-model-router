@@ -21,6 +21,7 @@ import type {
   ModelRoute,
   ModelCooldownEntry,
   CustomSessionEntry,
+  UsageRecord,
 } from './types';
 import {
   profileNames,
@@ -84,7 +85,12 @@ const extractSingleUsageCost = (item: unknown): number => {
   countedObjects.add(item);
   const total =
     usageObj && isObjectRecord(usageObj.cost) ? usageObj.cost.total : undefined;
-  if (typeof total === 'number' && total > 0 && usageObj) {
+  if (
+    typeof total === 'number' &&
+    Number.isFinite(total) &&
+    total > 0 &&
+    usageObj
+  ) {
     countedObjects.add(usageObj);
     return total;
   }
@@ -111,6 +117,21 @@ export const extractUncountedMessageCost = (input: unknown): number => {
 
 export const markMessageCostCounted = (input: unknown): void => {
   extractUncountedMessageCost(input);
+};
+
+export const extractTrailingBranchUsageCost = (
+  entries: readonly CustomSessionEntry[] | undefined,
+): number => {
+  if (!entries) return 0;
+  let cost = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type === 'custom' && entry.customType === 'router-state') {
+      break;
+    }
+    cost += extractUncountedMessageCost(entry);
+  }
+  return cost;
 };
 
 const getCaseInsensitiveHeader = (
@@ -265,6 +286,7 @@ const formatModelSwitchReasoning = (
   preCooldownFirst: string | undefined,
   preCooldownRemainingMs: number,
   isPrimaryRecovery: boolean,
+  isVisionFallback: boolean,
 ): string => {
   const baseReasoning = unwrapOriginalReasoning(rawReasoning);
   if (reason === 'retry' && failed) {
@@ -286,6 +308,9 @@ const formatModelSwitchReasoning = (
   }
   if (preCooldownFirst && resolvedRef !== preCooldownFirst) {
     return `Fallback to ${resolvedRef} because ${preCooldownFirst} was unavailable. (Original: ${baseReasoning})`;
+  }
+  if (isVisionFallback) {
+    return `Fallback to ${resolvedRef} because ${originalTarget} does not support image attachments. (Original: ${baseReasoning})`;
   }
   if (resolvedRef !== originalTarget) {
     return `Preserved fallback ${resolvedRef} for ${tier} tier. (Original: ${baseReasoning})`;
@@ -404,6 +429,7 @@ export interface RouterProviderState<TContext = ExtensionContext> {
 export interface RouterProviderActions<TContext = ExtensionContext> {
   persistState: () => void;
   recordDebugDecision: (decision: RoutingDecision) => void;
+  recordClassifierUsage?: (record: UsageRecord) => void;
   getThinkingOverride: (
     profileName: string,
     tier: RouterTier,
@@ -489,7 +515,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
     };
 
     const resolveFirstAvailableModel = (candidates: string[]) => {
-      let lastError: unknown;
+      let lastError: Error | undefined;
       for (let i = 0; i < candidates.length; i++) {
         const modelRef = candidates[i];
         const resolved = resolveCandidate(modelRef);
@@ -499,13 +525,10 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
         }
         return { ...resolved, modelRef, index: i };
       }
-      throw lastError instanceof Error
-        ? lastError
-        : new Error(
-            typeof lastError === 'string'
-              ? lastError
-              : 'Failed to resolve any model in the routing chain.',
-          );
+      throw (
+        lastError ??
+        new Error('Failed to resolve any model in the routing chain.')
+      );
     };
 
     const resolveDelegatedThinking = (
@@ -597,7 +620,9 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       };
     }
 
-    // Account for any completed assistant or toolResult (e.g. codemode) usage not yet recorded.
+    // Account for any completed assistant, toolResult (e.g. codemode), or trailing
+    // branch UsageEntry (e.g. subagent pi.appendUsage / cache_warm) not yet recorded.
+    const branchEntries = ctxSessionManager?.getBranch?.();
     for (const msg of request.messages) {
       state.accumulatedCost += extractUncountedMessageCost(msg);
     }
@@ -606,19 +631,46 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
         request.failed.message,
       );
     }
+    state.accumulatedCost += extractTrailingBranchUsageCost(branchEntries);
 
     state.selectedProfile = profileName;
     state.routerEnabled = true;
 
-    const isBudgetExceeded =
+    const isBudgetExceededNow = () =>
       state.currentConfig.maxSessionBudget !== undefined &&
       state.accumulatedCost >= state.currentConfig.maxSessionBudget;
 
+    const applyBudgetDowngrade = (
+      current: RoutingDecision,
+    ): RoutingDecision => {
+      if (
+        current.isBudgetForced ||
+        current.tier !== 'high' ||
+        !isBudgetExceededNow()
+      ) {
+        return current;
+      }
+      const downgradedTier = resolveAvailableTier(profile, 'medium');
+      if (downgradedTier === 'high') {
+        return { ...current, isBudgetForced: true };
+      }
+      const downgraded = buildRoutingDecision(
+        profileName,
+        profile,
+        downgradedTier,
+        phaseForTier(downgradedTier),
+        `Budget exceeded. Downgraded from high to ${downgradedTier} tier. (Original: ${unwrapOriginalReasoning(current.reasoning)})`,
+        state.thinkingByProfile[profileName],
+        current.isClassifier,
+      );
+      downgraded.isBudgetForced = true;
+      return downgraded;
+    };
+
+    const isBudgetExceeded = isBudgetExceededNow();
+
     const context: Context = { messages: request.messages as Message[] };
-    const turnUserMessage = resolveTurnUserMessage(
-      context,
-      ctxSessionManager?.getBranch?.(),
-    );
+    const turnUserMessage = resolveTurnUserMessage(context, branchEntries);
     const lastMessage = request.messages.findLast((m) => m.role !== 'system');
     const isContinuation =
       request.reason === 'continuation' ||
@@ -636,17 +688,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       !hasChangedPinOnContinuation
     ) {
       if (isBudgetExceeded && previousDecision.tier === 'high') {
-        const downgradedTier = resolveAvailableTier(profile, 'medium');
-        decision = buildRoutingDecision(
-          profileName,
-          profile,
-          downgradedTier,
-          phaseForTier(downgradedTier),
-          `Budget exceeded. Downgraded from high to ${downgradedTier} tier. (Original: ${unwrapOriginalReasoning(previousDecision.reasoning)})`,
-          state.thinkingByProfile[profileName],
-          previousDecision.isClassifier,
-        );
-        decision.isBudgetForced = true;
+        decision = applyBudgetDowngrade(previousDecision);
       } else {
         decision = {
           ...previousDecision,
@@ -679,6 +721,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
         !decision.isRuleMatched &&
         !isBudgetExceeded
       ) {
+        let classifierUsageRecorded = false;
         const classifierResult = await runClassifier(
           state.currentConfig.classifierModel.model,
           registry,
@@ -690,9 +733,20 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
             signal: request.signal,
             sessionId,
             userMessage: turnUserMessage,
+            onUsage: (record) => {
+              classifierUsageRecorded = true;
+              if (actions.recordClassifierUsage) {
+                actions.recordClassifierUsage(record);
+              } else {
+                state.accumulatedCost += extractUncountedMessageCost({
+                  type: 'usage',
+                  usage: record.usage,
+                });
+              }
+            },
           },
         );
-        if (classifierResult?.cost) {
+        if (!classifierUsageRecorded && classifierResult?.cost) {
           state.accumulatedCost += classifierResult.cost;
         }
         request.signal?.throwIfAborted();
@@ -711,6 +765,8 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
             true,
           );
         }
+        // Re-check budget in case classifier spend pushed accumulatedCost over maxSessionBudget.
+        decision = applyBudgetDowngrade(decision);
       }
     }
 
@@ -830,8 +886,21 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
             now,
           )
         : 0;
+    const nonRecoveryFailedRef =
+      request.reason === 'retry' &&
+      request.failed?.model &&
+      !isContextRecoveryRetry
+        ? `${request.failed.model.provider}/${request.failed.model.id}`
+        : undefined;
     if (!isContinuation) {
       modelsToTry = deprioritizeCooledDownModels(modelsToTry);
+      if (nonRecoveryFailedRef && modelsToTry.length > 1) {
+        // Never let cooldown ordering move a just-failed model back ahead of untried fallbacks.
+        modelsToTry = preferCandidates(
+          modelsToTry,
+          (ref) => ref !== nonRecoveryFailedRef,
+        );
+      }
     }
 
     const resolved = resolveFirstAvailableModel(modelsToTry);
@@ -874,6 +943,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
           preCooldownFirst,
           preCooldownRemainingMs,
           !isFallbackTarget && Boolean(decision.isFallback),
+          imageAttached && !checkModelSupportsImage(originalTarget),
         ),
       };
     }

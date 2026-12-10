@@ -1365,5 +1365,94 @@ describe('routing.ts', () => {
       expect(abortedRes).toBeUndefined();
       expect(abortedUsages).toHaveLength(1);
     });
+
+    it('should prefer lower Model.rank classifiers in auto mode for text, vision, and cross-provider fallbacks', async () => {
+      const llamaDraft = createNativeClassifier({
+        provider: 'llama.cpp',
+        id: 'qwen-draft:q4',
+        api: 'typesafe-system-one',
+        input: ['text', 'image'],
+        rank: 3,
+        label: 'hf cache · draft for qwen-preset',
+      });
+      const llamaCache = createNativeClassifier({
+        provider: 'llama.cpp',
+        id: 'qwen-cached:q4',
+        api: 'llama-cpp-classify',
+        input: ['text'],
+        rank: 1,
+        label: 'hf cache',
+      });
+      const primaryText = createNativeClassifier({
+        provider: 'typesafe',
+        id: 'jev-latest',
+        api: 'typesafe-system-one',
+        input: ['text'],
+      });
+      const primaryVision = createNativeClassifier({
+        provider: 'opencode-go',
+        id: 'jev-1.14',
+        api: 'typesafe-system-one',
+        input: ['text', 'image'],
+        compat: { imageInput: 'state-image-urls', sendImageOptInHeader: false },
+      });
+
+      const classifyFn = vi
+        .fn()
+        .mockResolvedValue(createClassifyResult('medium'));
+
+      const rankedRegistry: RouterModelRegistry = {
+        ...mockRegistry,
+        getAvailableOfType: vi
+          .fn()
+          .mockResolvedValue([
+            llamaDraft,
+            llamaCache,
+            primaryText,
+            primaryVision,
+          ]),
+        classify: classifyFn,
+      };
+
+      // 1. Text-only turn: rank 0 (unset) beats rank 1 and rank 3, preserving catalog order on ties
+      const textRes = await runNativeClassifier(
+        'auto',
+        rankedRegistry,
+        context,
+      );
+      expect(classifyFn).toHaveBeenCalledTimes(1);
+      expect(classifyFn.mock.calls[0][0]).toBe(primaryText);
+      expect(textRes?.reasoning).toContain('typesafe/jev-latest');
+
+      // 2. Image-attached turn: rank 0 vision model beats rank 3 vision draft even though draft appeared first
+      classifyFn.mockClear();
+      const imageCtx = createUserCtx([
+        { type: 'text', text: 'Inspect this screenshot' },
+        { type: 'image', data: 'pngdata', mimeType: 'image/png' },
+      ]);
+      const visionRes = await runNativeClassifier(
+        'auto',
+        rankedRegistry,
+        imageCtx,
+      );
+      expect(classifyFn).toHaveBeenCalledTimes(1);
+      expect(classifyFn.mock.calls[0][0]).toBe(primaryVision);
+      expect(visionRes?.reasoning).toContain('opencode-go/jev-1.14');
+
+      // 3. Cross-provider fallback prefers rank 0 provider over rank 3 provider when primary fails
+      classifyFn.mockReset();
+      classifyFn
+        .mockResolvedValueOnce(createClassifyResult(null))
+        .mockResolvedValueOnce(createClassifyResult('high'));
+      const fallbackRes = await runNativeClassifier(
+        'auto',
+        rankedRegistry,
+        context,
+      );
+      expect(classifyFn).toHaveBeenCalledTimes(2);
+      expect(classifyFn.mock.calls[0][0]).toBe(primaryText);
+      expect(classifyFn.mock.calls[1][0]).toBe(primaryVision);
+      expect(fallbackRes?.reasoning).toContain('opencode-go/jev-1.14');
+    });
   });
 });

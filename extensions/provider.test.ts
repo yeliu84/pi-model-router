@@ -1437,5 +1437,207 @@ describe('provider.ts (virtual models)', () => {
         'because openai/gpt-4o-mini does not support image attachments',
       );
     });
+
+    it('should not persist state on direct requests, report true small-context virtual limits, and handle Pi 1.9.0 google-ai-ultra thinking constraints', async () => {
+      // 1. direct request never calls persistState
+      const vm = registerBalancedVm();
+      vi.mocked(mockActions.persistState).mockClear();
+      const directRoute = await vm.route(
+        buildRequest({ reason: 'direct', messages: [] }),
+        mockState.lastExtensionContext!,
+      );
+      expect(directRoute.model.id).toBe('gpt-4o-mini');
+      expect(mockActions.persistState).not.toHaveBeenCalled();
+
+      // 2. Small-context profile (e.g. local llama.cpp) reports true max contextWindow/maxTokens instead of 128K/16K defaults
+      mockState.currentConfig.profiles.local = {
+        high: { model: 'llama.cpp/qwen-32k', thinking: 'high' },
+        medium: { model: 'llama.cpp/qwen-16k', thinking: 'medium' },
+      };
+      mockState.currentModelRegistry!.find = (
+        provider: string,
+        modelId: string,
+      ) =>
+        provider === 'llama.cpp'
+          ? createTestModel({
+              provider,
+              id: modelId,
+              contextWindow: modelId === 'qwen-32k' ? 32_768 : 16_384,
+              maxTokens: modelId === 'qwen-32k' ? 8_192 : 4_096,
+              reasoning: true,
+            })
+          : createTestModel({ provider, id: modelId });
+
+      registerRouterProvider(mockPi, mockState, mockActions);
+      const localDef = registeredVirtualModels.get('router/local');
+      expect(localDef?.contextWindow).toBe(32_768);
+      expect(localDef?.maxTokens).toBe(8_192);
+
+      // 3. Pi 1.9.0 google-ai-ultra profile omits 'off' and clamps 'off' requests to 'low'
+      mockState.currentConfig.profiles.ultra = {
+        high: {
+          model: 'google-ai-ultra/gemini-4-hydrogen',
+          thinking: 'high',
+        },
+        medium: {
+          model: 'google-ai-ultra/gemini-4-carbon',
+          thinking: 'off',
+        },
+      };
+      mockState.currentModelRegistry!.find = (
+        provider: string,
+        modelId: string,
+      ) =>
+        provider === 'google-ai-ultra'
+          ? createTestModel({
+              provider,
+              id: modelId,
+              api: 'google-interactions',
+              reasoning: true,
+              thinkingLevelMap: {
+                off: null,
+                minimal: null,
+                low: 'low',
+                medium: 'medium',
+                high: 'high',
+                xhigh: modelId === 'gemini-4-hydrogen' ? 'xhigh' : null,
+                max: null,
+              },
+            })
+          : createTestModel({ provider, id: modelId });
+
+      registerRouterProvider(mockPi, mockState, mockActions);
+      const ultraDef = registeredVirtualModels.get('router/ultra');
+      expect(ultraDef?.thinkingLevels).toEqual([
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+      ]);
+      const ultraRoute = await ultraDef!.route(
+        buildRequest({
+          model: createTestModel({ id: 'ultra', provider: 'router' }),
+          messages: [createUserMsg('implement helper')],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(ultraRoute.model.provider).toBe('google-ai-ultra');
+      expect(ultraRoute.model.id).toBe('gemini-4-carbon');
+      expect(ultraRoute.thinkingLevel).toBe('low');
+    });
+
+    it('should check vision model auth availability, preserve fallbacks when no vision model is available, and prefer lower vision tiers when budget is exceeded', async () => {
+      mockState.currentConfig.profiles.balanced = {
+        high: { model: 'openai/gpt-4o', thinking: 'high' },
+        medium: {
+          model: 'deepseek/text-only',
+          thinking: 'medium',
+          fallbacks: ['anthropic/unauthed-vision'],
+        },
+        low: { model: 'google/gemini-flash', thinking: 'low' },
+      };
+      mockState.currentModelRegistry!.find = (
+        provider: string,
+        modelId: string,
+      ) =>
+        createTestModel({
+          provider,
+          id: modelId,
+          input: modelId === 'text-only' ? ['text'] : ['text', 'image'],
+          reasoning: true,
+        });
+      mockState.currentModelRegistry!.hasConfiguredAuth = (model: Model<Api>) =>
+        model.id !== 'unauthed-vision';
+
+      const vm = registerBalancedVm();
+      const imageMsg = createUserMsg([
+        { type: 'text', text: 'design this architecture from the diagram' },
+        { type: 'image', mimeType: 'image/png', data: 'png' },
+      ]);
+
+      // 1. Budget exceeded: high -> medium (no authed vision model) -> prefers low (authed vision) instead of re-escalating to high
+      mockState.currentConfig.maxSessionBudget = 0.05;
+      mockState.accumulatedCost = 0.1;
+      const budgetVisionRoute = await vm.route(
+        buildRequest({ messages: [imageMsg] }),
+        mockState.lastExtensionContext!,
+      );
+      expect(budgetVisionRoute.model.provider).toBe('google');
+      expect(budgetVisionRoute.model.id).toBe('gemini-flash');
+      expect(budgetVisionRoute.state?.lastDecision.tier).toBe('low');
+      expect(budgetVisionRoute.state?.lastDecision.isBudgetForced).toBe(true);
+
+      // 2. Within budget: medium tier ignores unauthed vision fallback and escalates to high
+      mockState.currentConfig.maxSessionBudget = undefined;
+      mockState.accumulatedCost = 0;
+      mockState.lastDecision = undefined;
+      mockState.pinnedTierByProfile.balanced = 'medium';
+      const authedEscalation = await vm.route(
+        buildRequest({ messages: [imageMsg] }),
+        mockState.lastExtensionContext!,
+      );
+      expect(authedEscalation.model.provider).toBe('openai');
+      expect(authedEscalation.model.id).toBe('gpt-4o');
+      expect(authedEscalation.state?.lastDecision.tier).toBe('high');
+
+      // 3. When NO tier has an available vision model, preserve the tier's fallback chain instead of collapsing to unavailable primary
+      mockState.currentConfig.profiles.balanced = {
+        medium: {
+          model: 'deepseek/unauthed-primary',
+          thinking: 'medium',
+          fallbacks: ['deepseek/authed-fallback'],
+        },
+      };
+      mockState.currentModelRegistry!.find = (
+        provider: string,
+        modelId: string,
+      ) =>
+        createTestModel({
+          provider,
+          id: modelId,
+          input: ['text'],
+          reasoning: true,
+        });
+      mockState.currentModelRegistry!.hasConfiguredAuth = (model: Model<Api>) =>
+        model.id === 'authed-fallback';
+
+      mockState.lastDecision = undefined;
+      const noVisionFallback = await vm.route(
+        buildRequest({ messages: [imageMsg] }),
+        mockState.lastExtensionContext!,
+      );
+      expect(noVisionFallback.model.id).toBe('authed-fallback');
+
+      // 4. Primary vision model lacking credentials falls back to authed vision fallback with "was unavailable" reasoning
+      mockState.currentConfig.profiles.balanced = {
+        medium: {
+          model: 'anthropic/unauthed-vision',
+          thinking: 'medium',
+          fallbacks: ['google/gemini-flash'],
+        },
+      };
+      mockState.currentModelRegistry!.find = (
+        provider: string,
+        modelId: string,
+      ) =>
+        createTestModel({
+          provider,
+          id: modelId,
+          input: ['text', 'image'],
+          reasoning: true,
+        });
+      mockState.currentModelRegistry!.hasConfiguredAuth = (model: Model<Api>) =>
+        model.id === 'gemini-flash';
+
+      mockState.lastDecision = undefined;
+      const unauthedPrimaryVision = await vm.route(
+        buildRequest({ messages: [imageMsg] }),
+        mockState.lastExtensionContext!,
+      );
+      expect(unauthedPrimaryVision.model.id).toBe('gemini-flash');
+      expect(unauthedPrimaryVision.state?.lastDecision.reasoning).toContain(
+        'because anthropic/unauthed-vision was unavailable',
+      );
+    });
   });
 });

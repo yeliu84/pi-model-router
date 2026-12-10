@@ -24,6 +24,7 @@ import { MAX_DEBUG_HISTORY } from './constants';
 import {
   isRouterPersistedState,
   buildPersistedState,
+  cloneThinkingByProfile,
   serializePersistedStateSnapshot,
 } from './state';
 import { updateStatus, formatDecision, notifyUnsupportedThinking } from './ui';
@@ -186,9 +187,11 @@ const routerExtension = <
     recordClassifierUsage,
     getThinkingOverride,
     syncPiThinkingLevel,
-    syncTrailingUsage: (ctx: TCtx) => {
+    syncTrailingUsage: (ctx: TCtx, options?: { persist?: boolean }) => {
       syncTrailingBranchUsage(ctx);
-      persistState();
+      if (options?.persist !== false) {
+        persistState();
+      }
     },
     updateStatus: (ctx: TCtx) =>
       updateStatus(
@@ -344,7 +347,10 @@ const routerExtension = <
         Object.assign(state.pinnedTierByProfile, savedState.pinByProfile);
       }
       if (savedState.thinkingByProfile) {
-        Object.assign(state.thinkingByProfile, savedState.thinkingByProfile);
+        Object.assign(
+          state.thinkingByProfile,
+          cloneThinkingByProfile(savedState.thinkingByProfile),
+        );
       }
       if (savedState.pinTier && state.selectedProfile) {
         state.pinnedTierByProfile[state.selectedProfile] = savedState.pinTier;
@@ -391,8 +397,19 @@ const routerExtension = <
           );
           state.routerEnabled = false;
         } else {
-          // Sync pi's thinking level display with the router's last decision
-          syncPiThinkingLevel(state.lastDecision?.thinking);
+          // Sync pi's thinking level display with the active profile's last decision / override
+          const matchingDecision =
+            state.lastDecision?.profile === state.selectedProfile
+              ? state.lastDecision
+              : undefined;
+          syncPiThinkingLevel(
+            matchingDecision
+              ? (getThinkingOverride(
+                  state.selectedProfile,
+                  matchingDecision.tier,
+                ) ?? matchingDecision.thinking)
+              : undefined,
+          );
         }
       } else {
         ctx.ui.notify(

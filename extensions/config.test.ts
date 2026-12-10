@@ -670,6 +670,12 @@ describe('config.ts', () => {
               },
       };
       expect(getUnsupportedTiers(profile, 'off', registry)).toEqual(['high']);
+      expect(getUnsupportedTiers(profile, 'off', registry, ['medium'])).toEqual(
+        [],
+      );
+      expect(getUnsupportedTiers(profile, 'off', registry, ['high'])).toEqual([
+        'high',
+      ]);
     });
   });
 

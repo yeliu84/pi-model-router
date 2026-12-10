@@ -94,6 +94,46 @@ describe('state.ts', () => {
       expect(state.selectedProfile).toBe('');
       expect(state.pinTier).toBeUndefined();
     });
+
+    it('should isolate nested thinkingByProfile maps and debugHistory from later in-place mutations', () => {
+      const thinkingByProfile: {
+        balanced?: { high?: 'high' | 'xhigh' };
+      } = { balanced: { high: 'high' } };
+      const debugHistory: RoutingDecision[] = [
+        {
+          profile: 'balanced',
+          tier: 'high',
+          phase: 'planning',
+          targetProvider: 'openai',
+          targetModelId: 'gpt-6.2-astra',
+          targetLabel: 'openai/gpt-6.2-astra',
+          reasoning: 'Planning',
+          thinking: 'high',
+          timestamp: 1000,
+        },
+      ];
+
+      const persisted = buildPersistedState(
+        true,
+        'balanced',
+        {},
+        thinkingByProfile,
+        false,
+        false,
+        debugHistory,
+        debugHistory[0],
+        undefined,
+        0,
+      );
+
+      thinkingByProfile.balanced!.high = 'xhigh';
+      debugHistory.length = 0;
+
+      expect(persisted.thinkingByProfile).toEqual({
+        balanced: { high: 'high' },
+      });
+      expect(persisted.debugHistory).toHaveLength(1);
+    });
   });
 
   describe('serializePersistedStateSnapshot & isSameVirtualRouterState', () => {

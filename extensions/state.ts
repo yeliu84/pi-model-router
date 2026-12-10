@@ -63,6 +63,16 @@ export const isRouterPersistedState = (
   );
 };
 
+export const cloneThinkingByProfile = (
+  thinkingByProfile: RouterThinkingByProfile,
+): RouterThinkingByProfile => {
+  const cloned: RouterThinkingByProfile = {};
+  for (const [profile, tiers] of Object.entries(thinkingByProfile)) {
+    if (tiers) cloned[profile] = { ...tiers };
+  }
+  return cloned;
+};
+
 export const buildPersistedState = (
   routerEnabled: boolean,
   selectedProfile: string | undefined,
@@ -80,10 +90,10 @@ export const buildPersistedState = (
     selectedProfile: selectedProfile ?? '',
     pinTier: selectedProfile ? pinnedTierByProfile[selectedProfile] : undefined,
     pinByProfile: { ...pinnedTierByProfile },
-    thinkingByProfile: { ...thinkingByProfile },
+    thinkingByProfile: cloneThinkingByProfile(thinkingByProfile),
     debugEnabled,
     widgetEnabled,
-    debugHistory,
+    debugHistory: [...debugHistory],
     lastPhase: lastDecision?.phase,
     lastDecision,
     lastNonRouterModel,

@@ -386,6 +386,32 @@ describe('commands.ts', () => {
         ctx.ui.notify.mock.calls.filter((c) => c[1] === 'warning'),
       ).toHaveLength(0);
 
+      // Single-tier thinking override only checks that tier (no false warnings for unrelated tiers)
+      state.currentConfig.profiles.balanced = {
+        high: { model: 'openai/gpt-6.2-astra', thinking: 'high' },
+        low: { model: 'openai/gpt-6-luna', thinking: 'low' },
+      };
+      ctx.modelRegistry.find = vi.fn((provider: string, modelId: string) => ({
+        ...createTestModel(provider, modelId),
+        reasoning: true,
+        thinkingLevelMap:
+          modelId === 'gpt-6.2-astra'
+            ? { off: null, xhigh: 'xhigh' }
+            : { off: 'none', xhigh: null },
+      }));
+      ctx.ui.notify.mockClear();
+      await cmd.handler('thinking low off', ctx);
+      await cmd.handler('thinking high xhigh', ctx);
+      expect(
+        ctx.ui.notify.mock.calls.filter((c) => c[1] === 'warning'),
+      ).toHaveLength(0);
+
+      await cmd.handler('thinking low xhigh', ctx);
+      expect(ctx.ui.notify).toHaveBeenLastCalledWith(
+        "Router thinking (low) set to xhigh. low tier may not support 'xhigh'.",
+        'warning',
+      );
+
       // Clearing single remaining tier removes empty profile map
       state.thinkingByProfile.balanced = { high: 'high' };
       await cmd.handler('thinking high auto', ctx);
@@ -400,12 +426,16 @@ describe('commands.ts', () => {
     });
 
     it('should handle /router disable success and failure guards', async () => {
-      const { pi, state, actions, ctx, cmd } = setupCommand();
+      const syncTrailingUsage = vi.fn();
+      const { pi, state, actions, ctx, cmd } = setupCommand({
+        syncTrailingUsage,
+      });
 
       await cmd.handler('disable', ctx);
       expect(pi.setModel).toHaveBeenCalledWith(
         expect.objectContaining({ provider: 'openai', id: 'gpt-4o' }),
       );
+      expect(syncTrailingUsage).toHaveBeenCalledWith(ctx, { persist: false });
       expect(state.routerEnabled).toBe(false);
       expect(actions.persistState).toHaveBeenCalled();
 

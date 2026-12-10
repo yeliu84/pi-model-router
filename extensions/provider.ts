@@ -276,18 +276,31 @@ const unwrapOriginalReasoning = (reasoning: string): string => {
     : reasoning;
 };
 
-const formatModelSwitchReasoning = (
-  resolvedRef: string,
-  tier: RouterTier,
-  originalTarget: string,
-  rawReasoning: string,
-  reason: ModelRouteRequest<VirtualRouterState>['reason'],
-  failed: ModelRouteRequest<VirtualRouterState>['failed'],
-  preCooldownFirst: string | undefined,
-  preCooldownRemainingMs: number,
-  isPrimaryRecovery: boolean,
-  isVisionFallback: boolean,
-): string => {
+const formatModelSwitchReasoning = ({
+  resolvedRef,
+  tier,
+  originalTarget,
+  rawReasoning,
+  reason,
+  failed,
+  preCooldownFirst,
+  preCooldownRemainingMs,
+  isPrimaryRecovery,
+  isVisionFallback,
+  isOriginalUnavailable,
+}: {
+  resolvedRef: string;
+  tier: RouterTier;
+  originalTarget: string;
+  rawReasoning: string;
+  reason: ModelRouteRequest<VirtualRouterState>['reason'];
+  failed: ModelRouteRequest<VirtualRouterState>['failed'];
+  preCooldownFirst: string | undefined;
+  preCooldownRemainingMs: number;
+  isPrimaryRecovery: boolean;
+  isVisionFallback: boolean;
+  isOriginalUnavailable: boolean;
+}): string => {
   const baseReasoning = unwrapOriginalReasoning(rawReasoning);
   if (reason === 'retry' && failed) {
     const errSuffix = failed.message.errorMessage
@@ -311,6 +324,9 @@ const formatModelSwitchReasoning = (
   }
   if (isVisionFallback) {
     return `Fallback to ${resolvedRef} because ${originalTarget} does not support image attachments. (Original: ${baseReasoning})`;
+  }
+  if (isOriginalUnavailable) {
+    return `Fallback to ${resolvedRef} because ${originalTarget} was unavailable. (Original: ${baseReasoning})`;
   }
   if (resolvedRef !== originalTarget) {
     return `Preserved fallback ${resolvedRef} for ${tier} tier. (Original: ${baseReasoning})`;
@@ -477,7 +493,16 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
           ok: false;
           error: string;
         } => {
-      const { provider, modelId } = parseCanonicalModelRef(modelRef);
+      let provider: string;
+      let modelId: string;
+      try {
+        ({ provider, modelId } = parseCanonicalModelRef(modelRef));
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
       if (provider === 'router') {
         return {
           ok: false,
@@ -773,6 +798,10 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
     const imageAttached = hasImageAttachment(context);
     const checkModelSupportsImage = (modelRef: string) =>
       findModelByRef(modelRef, registry)?.input?.includes('image') ?? false;
+    const checkAvailableModelSupportsImage = (modelRef: string) => {
+      const candidate = resolveCandidate(modelRef);
+      return candidate.ok && Boolean(candidate.model.input?.includes('image'));
+    };
 
     const preferredForImageCheck =
       previousDecision?.tier === decision.tier
@@ -782,7 +811,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
     if (
       imageAttached &&
       !getTierModels(profile, decision.tier, preferredForImageCheck).some(
-        checkModelSupportsImage,
+        checkAvailableModelSupportsImage,
       )
     ) {
       const currentTierIdx = ROUTER_TIERS.indexOf(decision.tier);
@@ -791,10 +820,15 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
         currentTierIdx,
       ).reverse() as RouterTier[];
       const lowerTiers = ROUTER_TIERS.slice(currentTierIdx + 1) as RouterTier[];
-      const foundTier = [...higherTiers, ...lowerTiers].find((t) =>
-        getTierModels(profile, t).some(checkModelSupportsImage),
+      const searchTiers = isBudgetExceededNow()
+        ? [...lowerTiers, ...higherTiers]
+        : [...higherTiers, ...lowerTiers];
+      const foundTier = searchTiers.find((t) =>
+        getTierModels(profile, t).some(checkAvailableModelSupportsImage),
       );
       if (foundTier) {
+        const preserveBudgetForced =
+          decision.isBudgetForced && foundTier !== 'high';
         decision = buildRoutingDecision(
           profileName,
           profile,
@@ -804,6 +838,9 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
           state.thinkingByProfile[profileName],
           false,
         );
+        if (preserveBudgetForced) {
+          decision.isBudgetForced = true;
+        }
       }
     }
 
@@ -827,9 +864,11 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
 
     let modelsToTry = getTierModels(profile, decision.tier, preferredModel);
     if (imageAttached) {
-      modelsToTry = modelsToTry.filter(checkModelSupportsImage);
-      if (modelsToTry.length === 0) {
-        modelsToTry = [preferredModel];
+      const visionCandidates = modelsToTry.filter(
+        checkAvailableModelSupportsImage,
+      );
+      if (visionCandidates.length > 0) {
+        modelsToTry = visionCandidates;
       }
     }
 
@@ -933,18 +972,20 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
         targetModelId: resolved.modelId,
         targetLabel: resolved.modelRef,
         isFallback: isFallbackTarget ? true : undefined,
-        reasoning: formatModelSwitchReasoning(
-          resolved.modelRef,
-          decision.tier,
+        reasoning: formatModelSwitchReasoning({
+          resolvedRef: resolved.modelRef,
+          tier: decision.tier,
           originalTarget,
-          decision.reasoning,
-          request.reason,
-          request.failed,
+          rawReasoning: decision.reasoning,
+          reason: request.reason,
+          failed: request.failed,
           preCooldownFirst,
           preCooldownRemainingMs,
-          !isFallbackTarget && Boolean(decision.isFallback),
-          imageAttached && !checkModelSupportsImage(originalTarget),
-        ),
+          isPrimaryRecovery: !isFallbackTarget && Boolean(decision.isFallback),
+          isVisionFallback:
+            imageAttached && !checkModelSupportsImage(originalTarget),
+          isOriginalUnavailable: !resolveCandidate(originalTarget).ok,
+        }),
       };
     }
 
@@ -985,10 +1026,12 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
         : nextState,
     };
   } finally {
-    try {
-      actions.persistState();
-    } catch {
-      // Ignore: extension context may be stale after session teardown.
+    if (request.reason !== 'direct') {
+      try {
+        actions.persistState();
+      } catch {
+        // Ignore: extension context may be stale after session teardown.
+      }
     }
   }
 };
@@ -1011,8 +1054,8 @@ export const registerRouterProvider = <TContext = ExtensionContext>(
     // Report the MAX context window and max output tokens across all tiers
     // before the first response. Afterwards, Pi uses the physical model's limits
     // and auto-compacts before sending if the routed model's context is smaller.
-    let maxContextWindow = DEFAULT_CONTEXT_WINDOW;
-    let maxMaxTokens = DEFAULT_MAX_TOKENS;
+    let maxContextWindow = 0;
+    let maxMaxTokens = 0;
     for (const tier of ROUTER_TIERS) {
       if (!profile[tier]) continue;
       const cw = resolveContextWindow(
@@ -1024,6 +1067,8 @@ export const registerRouterProvider = <TContext = ExtensionContext>(
       if (cw > maxContextWindow) maxContextWindow = cw;
       if (mot > maxMaxTokens) maxMaxTokens = mot;
     }
+    if (maxContextWindow === 0) maxContextWindow = DEFAULT_CONTEXT_WINDOW;
+    if (maxMaxTokens === 0) maxMaxTokens = DEFAULT_MAX_TOKENS;
 
     const thinkingLevels = resolveVirtualThinkingLevels(
       profile,

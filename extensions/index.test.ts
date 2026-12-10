@@ -409,6 +409,78 @@ describe('index.ts (orchestrator)', () => {
         expect.objectContaining({ enabled: false }),
       );
     });
+
+    it('should restore thinking level from active profile override and ignore lastDecision from unrelated profiles', async () => {
+      routerExtension(mockPi);
+
+      // 1. Active profile has thinkingByProfile override newer than lastDecision.thinking,
+      //    and later thinking_level_select mutations must not corrupt the historical branch entry.
+      const savedThinkingByProfile = { balanced: { high: 'xhigh' as const } };
+      const overrideCtx = buildMockCtx();
+      overrideCtx.model = { provider: 'openai', id: 'gpt-4o' };
+      overrideCtx.sessionManager.getBranch = () => [
+        {
+          type: 'custom',
+          customType: 'router-state',
+          data: {
+            enabled: true,
+            selectedProfile: 'balanced',
+            thinkingByProfile: savedThinkingByProfile,
+            lastDecision: {
+              profile: 'balanced',
+              tier: 'high',
+              phase: 'planning',
+              targetProvider: 'openai',
+              targetModelId: 'gpt-4o',
+              targetLabel: 'openai/gpt-4o',
+              reasoning: 'Planning',
+              thinking: 'high',
+              timestamp: Date.now(),
+            },
+            timestamp: Date.now(),
+          },
+        },
+      ];
+      mockPi.setThinkingLevel.mockClear();
+      await emit('session_start', overrideCtx);
+      expect(mockPi.setThinkingLevel).toHaveBeenCalledWith('xhigh');
+
+      // Wait for internal thinking echo release, then emit a user thinking change
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      overrideCtx.model = { provider: 'router', id: 'balanced' };
+      await emit('thinking_level_select', overrideCtx, { level: 'low' });
+      expect(savedThinkingByProfile).toEqual({ balanced: { high: 'xhigh' } });
+
+      // 2. lastDecision belongs to a different profile -> do NOT clobber Pi's thinking level
+      const mismatchCtx = buildMockCtx();
+      mismatchCtx.model = { provider: 'openai', id: 'gpt-4o' };
+      mismatchCtx.sessionManager.getBranch = () => [
+        {
+          type: 'custom',
+          customType: 'router-state',
+          data: {
+            enabled: true,
+            selectedProfile: 'balanced',
+            thinkingByProfile: {},
+            lastDecision: {
+              profile: 'deep',
+              tier: 'high',
+              phase: 'planning',
+              targetProvider: 'anthropic',
+              targetModelId: 'claude-opus-5-5',
+              targetLabel: 'anthropic/claude-opus-5-5',
+              reasoning: 'Deep planning',
+              thinking: 'max',
+              timestamp: Date.now(),
+            },
+            timestamp: Date.now(),
+          },
+        },
+      ];
+      mockPi.setThinkingLevel.mockClear();
+      await emit('session_start', mismatchCtx);
+      expect(mockPi.setThinkingLevel).not.toHaveBeenCalled();
+    });
   });
 
   describe('lifecycle, cost accounting, and cooldown integration', () => {

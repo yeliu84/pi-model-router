@@ -75,7 +75,7 @@ export const registerCommands = <
       strict?: boolean,
     ) => Promise<boolean>;
     syncPiThinkingLevel: (level: ThinkingLevel | undefined) => void;
-    syncTrailingUsage?: (ctx: TCtx) => void;
+    syncTrailingUsage?: (ctx: TCtx, options?: { persist?: boolean }) => void;
   },
 ) => {
   const SUBCOMMAND_DETAILS = [
@@ -430,6 +430,7 @@ export const registerCommands = <
       ctx.ui.notify(`Failed to switch to ${state.lastNonRouterModel}`, 'error');
       return;
     }
+    actions.syncTrailingUsage?.(ctx, { persist: false });
     state.routerEnabled = false;
     actions.persistState();
     actions.updateStatus(ctx);

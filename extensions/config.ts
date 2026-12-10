@@ -632,8 +632,9 @@ export const getUnsupportedTiers = (
   profile: RouterProfile,
   level: ThinkingLevel,
   modelRegistry?: RouterModelCapabilityLookup,
+  tiers: readonly RouterTier[] = ROUTER_TIERS,
 ): string[] =>
-  ROUTER_TIERS.filter((tier) => {
+  tiers.filter((tier) => {
     const tierConfig = profile[tier];
     if (!tierConfig) return false;
     if (level === 'off') {

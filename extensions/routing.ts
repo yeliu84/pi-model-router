@@ -685,6 +685,11 @@ const normalizeClassifierCallOptions = (
   return signalOrOptions;
 };
 
+const getModelRank = (model: ClassifierModel<ClassifierApi>): number =>
+  typeof model.rank === 'number' && Number.isFinite(model.rank)
+    ? model.rank
+    : 0;
+
 export const runNativeClassifier = async (
   classifierModelRef: string,
   modelRegistry: RouterModelRegistry,
@@ -720,10 +725,13 @@ export const runNativeClassifier = async (
       signal ? { signal } : undefined,
     );
     if (signal?.aborted) return undefined;
-    classifierModel = pickClassifierCandidate(available);
+    const ranked = [...available].sort(
+      (a, b) => getModelRank(a) - getModelRank(b),
+    );
+    classifierModel = pickClassifierCandidate(ranked);
     if (classifierModel) {
       fallbackClassifierModel = pickClassifierCandidate(
-        available.filter((m) => m.provider !== classifierModel!.provider),
+        ranked.filter((m) => m.provider !== classifierModel!.provider),
       );
     }
   } else {

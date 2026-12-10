@@ -9,7 +9,7 @@ import type {
   RouterModelCapabilityLookup,
   ModelCooldownEntry,
 } from './types';
-import { getUnsupportedTiers } from './config';
+import { getUnsupportedTiers, ROUTER_TIERS } from './config';
 
 const getEffectiveThinking = (
   thinkingByProfile: RouterThinkingByProfile,
@@ -98,7 +98,12 @@ export const notifyUnsupportedThinking = (
   level: ThinkingLevel | undefined,
 ): void => {
   if (!profile || !level) return;
-  const unsupported = getUnsupportedTiers(profile, level, ctx.modelRegistry);
+  const unsupported = getUnsupportedTiers(
+    profile,
+    level,
+    ctx.modelRegistry,
+    scope === 'all' ? ROUTER_TIERS : [scope],
+  );
   if (unsupported.length > 0) {
     ctx.ui.notify(
       formatUnsupportedThinkingWarning(scope, level, unsupported),

@@ -2,6 +2,20 @@
 
 All notable changes to `@yeliu84/pi-model-router` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- Updated peer-tested Pi packages to `1.9.0` (including full compatibility with Pi `1.9.0`'s `google-ai-ultra` / `google-interactions` provider and `LLAMA_BASE_URL` startup model discovery) and `oxfmt` to `^0.82.0`.
+- Adopted Pi `1.9.0`'s cross-provider `Model.rank` ordering in `"classifierModel": "auto"` so primary classifiers (`rank: 0` / unset) consistently outrank demoted entries (such as `llama.cpp` `hf cache` duplicates and `draft for <preset>` models) for text, vision, and cross-provider fallback selection.
+
+### Fixed
+
+- Scoped unsupported thinking-level warnings in `/router thinking <tier> <level>` strictly to the targeted tier instead of warning about unrelated tiers in the profile (e.g., models with `thinkingLevelMap.off: null` when setting `/router thinking low off`).
+- Checked model availability and credentials when evaluating vision-capable tiers and candidates, preserved fallback chains when no vision model is available across tiers, reported accurate unavailability fallback reasons, and preferred lower vision-capable tiers over re-escalating to `high` when `maxSessionBudget` is exceeded.
+- Reported the true maximum `contextWindow` and `maxTokens` across configured tiers on registered virtual models instead of inflating small-context profiles (such as local `llama.cpp` setups) to `128K` / `16K` defaults.
+- Prevented `direct` background routing requests from persisting `router-state` entries, isolated persisted and restored `thinkingByProfile` / `debugHistory` snapshots from subsequent in-place mutations (keeping `/tree` branch history intact), synced restored thinking levels strictly from the active profile's decision and active `thinkingByProfile` override during `session_start` / `/tree` restore, and flushed trailing router usage before disabling the router via `/router disable`.
+
 ## [0.5.9] - 2026-12-03
 
 ### Added

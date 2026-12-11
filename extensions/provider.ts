@@ -4,9 +4,13 @@ import {
   type Context,
   type Message,
   type Model,
+  type SystemMessage,
 } from '@earendil-works/pi-ai';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
-import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
+import type {
+  AgentMessage,
+  ThinkingLevel,
+} from '@earendil-works/pi-agent-core';
 import type {
   RouterConfig,
   RoutingDecision,
@@ -21,11 +25,13 @@ import type {
   ModelRoute,
   ModelCooldownEntry,
   CustomSessionEntry,
+  SystemPromptModel,
   UsageRecord,
 } from './types';
 import {
   profileNames,
   parseCanonicalModelRef,
+  parsePositiveNumber,
   findModelByRef,
   isObjectRecord,
   ROUTER_TIERS,
@@ -69,6 +75,23 @@ const isBillableUsageRecord = (value: Record<string, unknown>): boolean =>
   value.type === 'branch_summary' ||
   value.type === 'usage';
 
+const extractUsageTotalCost = (
+  usageObj: Record<string, unknown> | undefined,
+): number => {
+  const costObj =
+    usageObj && isObjectRecord(usageObj.cost) ? usageObj.cost : undefined;
+  if (!costObj) return 0;
+  if (typeof costObj.total === 'number' && Number.isFinite(costObj.total)) {
+    return costObj.total > 0 ? costObj.total : 0;
+  }
+  return (
+    (parsePositiveNumber(costObj.input) ?? 0) +
+    (parsePositiveNumber(costObj.output) ?? 0) +
+    (parsePositiveNumber(costObj.cacheRead) ?? 0) +
+    (parsePositiveNumber(costObj.cacheWrite) ?? 0)
+  );
+};
+
 const extractSingleUsageCost = (item: unknown): number => {
   if (!isObjectRecord(item)) return 0;
   if (item.type === 'message') {
@@ -83,14 +106,8 @@ const extractSingleUsageCost = (item: unknown): number => {
     return 0;
   }
   countedObjects.add(item);
-  const total =
-    usageObj && isObjectRecord(usageObj.cost) ? usageObj.cost.total : undefined;
-  if (
-    typeof total === 'number' &&
-    Number.isFinite(total) &&
-    total > 0 &&
-    usageObj
-  ) {
+  const total = extractUsageTotalCost(usageObj);
+  if (total > 0 && usageObj) {
     countedObjects.add(usageObj);
     return total;
   }
@@ -334,15 +351,135 @@ const formatModelSwitchReasoning = ({
   return rawReasoning;
 };
 
+const ROUTER_MODEL_SECTION_RE =
+  /^<model>\nYou are powered by the model [^\n]+ \((?:id: [^\n]+, )?provider: router\)\.\n<\/model>$/;
+
+export const renderSystemPromptModelSection = (
+  model: SystemPromptModel,
+): string => {
+  const name = model.name || model.id;
+  const details =
+    name === model.id
+      ? `provider: ${model.provider}`
+      : `id: ${model.id}, provider: ${model.provider}`;
+  return `<model>\nYou are powered by the model ${name} (${details}).\n</model>`;
+};
+
+const isSystemMessage = (message: AgentMessage): message is SystemMessage =>
+  typeof message === 'object' && message !== null && message.role === 'system';
+
+const hasNonEmptySystemContent = (content: SystemMessage['content']): boolean =>
+  typeof content === 'string'
+    ? content.length > 0
+    : content.some((part) => part.type === 'text' && part.text.length > 0);
+
+const isEmptySystemMessage = (msg: SystemMessage): boolean =>
+  !hasNonEmptySystemContent(msg.content) &&
+  (!msg.toolsAdded || msg.toolsAdded.length === 0) &&
+  (!msg.toolsRemoved || msg.toolsRemoved.length === 0);
+
+const omitModelSection = (
+  msg: SystemMessage,
+  index: number,
+): SystemMessage | undefined => {
+  const { model: _dropped, ...remainingSections } = msg.sections ?? {};
+  const hasRemainingSections = Object.keys(remainingSections).length > 0;
+  if (index > 0 && !hasRemainingSections && isEmptySystemMessage(msg)) {
+    return undefined;
+  }
+  const { sections: _prevSections, ...rest } = msg;
+  return hasRemainingSections ? { ...rest, sections: remainingSections } : rest;
+};
+
+/**
+ * Replace Pi 1.9.1+'s virtual `router/*` `<model>` system prompt section with
+ * the routed physical model's real identity (preserving prompt caches across
+ * continuations, virtual profile switches, and physical→router switches onto
+ * the same physical model).
+ */
+export const rewriteRoutedModelSection = (
+  messages: readonly AgentMessage[],
+  routedModel: SystemPromptModel,
+): AgentMessage[] | undefined => {
+  const modelPatches: Array<{ index: number; value: string | null }> = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!isSystemMessage(msg) || !msg.sections || !('model' in msg.sections)) {
+      continue;
+    }
+    const value = msg.sections.model;
+    if (typeof value === 'string' || value === null) {
+      modelPatches.push({ index: i, value });
+    }
+  }
+  if (modelPatches.length === 0) return undefined;
+
+  const lastPatch = modelPatches[modelPatches.length - 1];
+  if (
+    typeof lastPatch.value !== 'string' ||
+    !ROUTER_MODEL_SECTION_RE.test(lastPatch.value)
+  ) {
+    return undefined;
+  }
+
+  let runStart = modelPatches.length - 1;
+  while (runStart > 0) {
+    const prev = modelPatches[runStart - 1];
+    if (
+      typeof prev.value === 'string' &&
+      ROUTER_MODEL_SECTION_RE.test(prev.value)
+    ) {
+      runStart--;
+    } else {
+      break;
+    }
+  }
+
+  const previousPhysicalValue =
+    runStart > 0 ? modelPatches[runStart - 1].value : undefined;
+  const rendered = renderSystemPromptModelSection(routedModel);
+  const keepFirstPatch = previousPhysicalValue !== rendered;
+  const firstRunIndex = modelPatches[runStart].index;
+  const omitIndices = new Set<number>();
+  for (
+    let i = keepFirstPatch ? runStart + 1 : runStart;
+    i < modelPatches.length;
+    i++
+  ) {
+    omitIndices.add(modelPatches[i].index);
+  }
+
+  const nextMessages: AgentMessage[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (omitIndices.has(i) && isSystemMessage(msg)) {
+      const updated = omitModelSection(msg, i);
+      if (updated) nextMessages.push(updated);
+    } else if (i === firstRunIndex && keepFirstPatch && isSystemMessage(msg)) {
+      nextMessages.push({
+        ...msg,
+        sections: {
+          ...msg.sections,
+          model: rendered,
+        },
+      });
+    } else {
+      nextMessages.push(msg);
+    }
+  }
+  return nextMessages;
+};
+
 const supportsReasoning = (
   profile: RouterConfig['profiles'][string],
   modelRegistry: RouterModelCapabilityLookup | undefined,
 ): boolean =>
-  ROUTER_TIERS.some((tier) =>
-    modelRegistry
-      ? findModelByRef(profile[tier]?.model, modelRegistry)?.reasoning
-      : profile[tier] && profile[tier].reasoning !== false,
-  );
+  ROUTER_TIERS.some((tier) => {
+    const tierConfig = profile[tier];
+    if (!tierConfig) return false;
+    const resolved = findModelByRef(tierConfig.model, modelRegistry);
+    return resolved?.reasoning ?? tierConfig.reasoning !== false;
+  });
 
 const resolveVirtualThinkingLevels = (
   profile: RouterConfig['profiles'][string],
@@ -440,6 +577,7 @@ export interface RouterProviderState<TContext = ExtensionContext> {
   accumulatedCost: number;
   modelCooldowns?: Map<string, ModelCooldownEntry>;
   inFlightModelRef?: string;
+  inFlightModel?: SystemPromptModel;
 }
 
 export interface RouterProviderActions<TContext = ExtensionContext> {
@@ -461,6 +599,12 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
   actions: RouterProviderActions<TContext>,
 ): Promise<ModelRoute<VirtualRouterState>> => {
   try {
+    // Clear any prior in-flight target up front for non-direct requests so pre-route
+    // aborts or validation errors never leave stale provider/prompt state.
+    if (request.reason !== 'direct') {
+      state.inFlightModelRef = undefined;
+      state.inFlightModel = undefined;
+    }
     request.signal?.throwIfAborted();
     const ctxRegistry =
       ctx &&
@@ -803,14 +947,14 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       return candidate.ok && Boolean(candidate.model.input?.includes('image'));
     };
 
-    const preferredForImageCheck =
-      previousDecision?.tier === decision.tier
+    const preferredModelFor = (d: RoutingDecision) =>
+      previousDecision?.tier === d.tier
         ? previousDecision.targetLabel
-        : decision.targetLabel;
+        : d.targetLabel;
 
     if (
       imageAttached &&
-      !getTierModels(profile, decision.tier, preferredForImageCheck).some(
+      !getTierModels(profile, decision.tier, preferredModelFor(decision)).some(
         checkAvailableModelSupportsImage,
       )
     ) {
@@ -857,12 +1001,11 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       };
     }
 
-    const preferredModel =
-      previousDecision?.tier === decision.tier
-        ? previousDecision.targetLabel
-        : decision.targetLabel;
-
-    let modelsToTry = getTierModels(profile, decision.tier, preferredModel);
+    let modelsToTry = getTierModels(
+      profile,
+      decision.tier,
+      preferredModelFor(decision),
+    );
     if (imageAttached) {
       const visionCandidates = modelsToTry.filter(
         checkAvailableModelSupportsImage,
@@ -945,6 +1088,11 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
     const resolved = resolveFirstAvailableModel(modelsToTry);
     const selectedModel = resolved.model;
     state.inFlightModelRef = resolved.modelRef;
+    state.inFlightModel = {
+      id: selectedModel.id,
+      name: selectedModel.name || selectedModel.id,
+      provider: selectedModel.provider,
+    };
 
     const isFallbackTarget =
       resolved.modelRef !== profile[decision.tier]?.model;

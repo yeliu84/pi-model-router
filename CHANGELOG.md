@@ -2,6 +2,19 @@
 
 All notable changes to `@yeliu84/pi-model-router` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- Updated peer-tested Pi packages to `1.9.1`.
+- Adopted Pi `1.9.1`'s `<model>` system prompt section via a `context_with_system` handler that replaces Pi's virtual `router/<profile>` model identity with the routed physical model's real `name`, `id`, and `provider` (ensuring models like Qwen4 35B A3B reason reliably while preserving prompt caches across continuations, virtual profile switches, and physical-to-router switches onto the same physical model).
+
+### Fixed
+
+- Fell back to configured tier/alias `reasoning` metadata when `modelRegistry` is bound but a tier model has not loaded into the catalog yet (e.g., local `llama.cpp` models at startup), inherited `reasoning: false` from model aliases cleanly without injecting default `'medium'` into `resolvedThinkingLevels`, and prevented virtual model `thinkingLevels` from being prematurely locked to `['off']`.
+- Added component-cost summation fallback (`input + output + cacheRead + cacheWrite`) in `extractUncountedMessageCost` when legacy usage entries omit `cost.total` (matching Pi `1.9.1`'s usage accounting) while continuing to honor explicit `cost.total === 0`.
+- Cleared stale `inFlightModel` / `inFlightModelRef` state at the start of non-`direct` routing attempts (so aborted or failing routes never leak stale state), rejected non-finite numeric config values (`Infinity` / `NaN`), and avoided overwriting `lastNonRouterModel` when `switchToRouterProfile` fails to switch models.
+
 ## [0.5.10] - 2026-12-10
 
 ### Changed

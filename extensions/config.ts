@@ -49,8 +49,10 @@ export const isThinkingLevel = (value: unknown): value is ThinkingLevel =>
 export const isRouterTier = (value: unknown): value is RouterTier =>
   value === 'high' || value === 'medium' || value === 'low';
 
-const parsePositiveNumber = (value: unknown): number | undefined =>
-  typeof value === 'number' && value > 0 ? value : undefined;
+export const parsePositiveNumber = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
 
 const parseThinkingLevels = (value: unknown): ThinkingLevel[] | undefined => {
   if (!Array.isArray(value)) return undefined;
@@ -314,9 +316,10 @@ export const normalizeTierConfig = (
     (effectiveReasoning === false ? [] : [...DEFAULT_THINKING_LEVELS]);
 
   // Auto-add the tier's thinking value if it's not 'off' and not already present,
-  // but only if the user didn't explicitly constrain the thinkingLevels array.
+  // but only if the model supports reasoning and the user didn't explicitly constrain thinkingLevels.
   const resolvedThinkingLevels: ThinkingLevel[] = [...baseThinkingLevels];
   if (
+    effectiveReasoning !== false &&
     !explicitThinkingLevels &&
     thinking !== 'off' &&
     !resolvedThinkingLevels.includes(thinking)
@@ -330,7 +333,7 @@ export const normalizeTierConfig = (
     fallbacks,
     contextWindow: tierContextWindow,
     maxTokens: tierMaxTokens,
-    reasoning: tierReasoning,
+    reasoning: effectiveReasoning,
     thinkingLevels: tierThinkingLevels,
     resolvedContextWindow,
     resolvedMaxTokens,

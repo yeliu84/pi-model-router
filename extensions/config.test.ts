@@ -772,5 +772,51 @@ describe('config.ts', () => {
       });
       expect(resObj.warnings).toEqual([]);
     });
+
+    it('should reject non-finite numbers for maxSessionBudget, contextWindow, and maxTokens', () => {
+      const { config, warnings } = normalizeConfig({
+        maxSessionBudget: Number.POSITIVE_INFINITY,
+        models: {
+          alias: {
+            model: 'openai/gpt-4o',
+            contextWindow: Number.POSITIVE_INFINITY,
+            maxTokens: Number.NaN,
+          },
+        },
+        profiles: {
+          balanced: {
+            high: {
+              model: 'alias',
+              contextWindow: Number.POSITIVE_INFINITY,
+              maxTokens: Number.NaN,
+            },
+          },
+        },
+      });
+      expect(config.maxSessionBudget).toBeUndefined();
+      expect(config.models?.alias.contextWindow).toBeUndefined();
+      expect(config.models?.alias.maxTokens).toBeUndefined();
+      expect(config.profiles.balanced?.high?.contextWindow).toBeUndefined();
+      expect(config.profiles.balanced?.high?.maxTokens).toBeUndefined();
+      expect(warnings.length).toBeGreaterThanOrEqual(2);
+    });
+
+    it('should inherit reasoning=false from model aliases and keep resolvedThinkingLevels empty even when thinking is omitted', () => {
+      const { config, warnings } = normalizeConfig({
+        models: {
+          fast: { model: 'llama.cpp/qwen4-4b', reasoning: false },
+        },
+        profiles: {
+          nonReasoning: {
+            low: { model: 'fast' },
+          },
+        },
+      });
+      expect(warnings).toEqual([]);
+      expect(config.profiles.nonReasoning?.low?.reasoning).toBe(false);
+      expect(config.profiles.nonReasoning?.low?.resolvedThinkingLevels).toEqual(
+        [],
+      );
+    });
   });
 });

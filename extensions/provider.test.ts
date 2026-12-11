@@ -6,9 +6,12 @@ import {
   parseRetryAfterMs,
   applyProviderResponseCooldown,
   getActiveCooldownRemainingMs,
+  renderSystemPromptModelSection,
+  rewriteRoutedModelSection,
   type RouterProviderState,
   type RouterProviderActions,
 } from './provider';
+import { normalizeConfig } from './config';
 import type {
   Api,
   AssistantMessage,
@@ -16,10 +19,14 @@ import type {
   ClassifierModel,
   ClassifierResult,
   Model,
+  SystemMessage,
   Usage,
   UserMessage,
 } from '@earendil-works/pi-ai';
-import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
+import type {
+  AgentMessage,
+  ThinkingLevel,
+} from '@earendil-works/pi-agent-core';
 import type {
   RouterConfig,
   RouterModelRegistry,
@@ -1637,6 +1644,357 @@ describe('provider.ts (virtual models)', () => {
       expect(unauthedPrimaryVision.model.id).toBe('gemini-flash');
       expect(unauthedPrimaryVision.state?.lastDecision.reasoning).toContain(
         'because anthropic/unauthed-vision was unavailable',
+      );
+    });
+
+    it('should fall back to tier and alias reasoning config when currentModelRegistry is bound but models are not yet in catalog', () => {
+      mockState.currentConfig = normalizeConfig({
+        models: {
+          fast: { model: 'llama.cpp/qwen4-4b', reasoning: false },
+        },
+        profiles: {
+          local: {
+            high: { model: 'llama.cpp/qwen4-35b-a3b', thinking: 'high' },
+          },
+          nonReasoning: {
+            low: { model: 'fast' },
+          },
+        },
+      }).config;
+      mockState.currentModelRegistry = {
+        find: () => undefined,
+        hasConfiguredAuth: () => true,
+      };
+      mockState.lastRegisteredModels = '';
+
+      registerRouterProvider(mockPi, mockState, mockActions);
+
+      expect(
+        registeredVirtualModels.get('router/local')?.thinkingLevels,
+      ).toEqual(['off', 'low', 'medium', 'high']);
+      expect(
+        registeredVirtualModels.get('router/nonReasoning')?.thinkingLevels,
+      ).toEqual(['off']);
+    });
+
+    it('should fall back to summing component costs when legacy usage entries omit cost.total while honoring explicit zero totals', () => {
+      const legacyAssistant = {
+        role: 'assistant',
+        usage: {
+          cost: {
+            input: 0.01,
+            output: 0.025,
+            cacheRead: 0.002,
+            cacheWrite: 0.003,
+          },
+        },
+      };
+      expect(extractUncountedMessageCost(legacyAssistant)).toBeCloseTo(0.04, 8);
+      expect(extractUncountedMessageCost(legacyAssistant)).toBe(0);
+
+      const nonFiniteTotal = {
+        type: 'usage',
+        usage: {
+          cost: {
+            input: 0.005,
+            output: 0.01,
+            cacheRead: 0,
+            cacheWrite: 0,
+            total: Number.NaN,
+          },
+        },
+      };
+      expect(extractUncountedMessageCost(nonFiniteTotal)).toBeCloseTo(0.015, 8);
+
+      const explicitZeroTotal = {
+        type: 'usage',
+        usage: {
+          cost: {
+            input: 0.5,
+            output: 0.5,
+            cacheRead: 0,
+            cacheWrite: 0,
+            total: 0,
+          },
+        },
+      };
+      expect(extractUncountedMessageCost(explicitZeroTotal)).toBe(0);
+    });
+
+    it('should track inFlightModel across routed turns, preserve it across direct compaction calls, and clear it on routing errors', async () => {
+      const vm = registerBalancedVm();
+      const route = await vm.route(
+        buildRequest({
+          messages: [createUserMsg('architect the caching layer')],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(route.model.id).toBe('gpt-4o');
+      expect(mockState.inFlightModel).toEqual({
+        id: 'gpt-4o',
+        name: 'GPT-4o',
+        provider: 'openai',
+      });
+
+      // Direct compaction call must not overwrite inFlightModel
+      await vm.route(
+        buildRequest({
+          reason: 'direct',
+          messages: [createUserMsg('summarize conversation')],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(mockState.inFlightModel).toEqual({
+        id: 'gpt-4o',
+        name: 'GPT-4o',
+        provider: 'openai',
+      });
+
+      // Already-aborted non-direct route clears stale inFlightModel / inFlightModelRef immediately
+      const aborted = new AbortController();
+      aborted.abort();
+      await expect(
+        vm.route(
+          buildRequest({
+            signal: aborted.signal,
+            messages: [createUserMsg('aborted before routing')],
+          }),
+          mockState.lastExtensionContext!,
+        ),
+      ).rejects.toThrow();
+      expect(mockState.inFlightModel).toBeUndefined();
+      expect(mockState.inFlightModelRef).toBeUndefined();
+
+      // Failing route also leaves inFlightModel / inFlightModelRef cleared
+      mockState.currentModelRegistry!.hasConfiguredAuth = () => false;
+      await expect(
+        vm.route(
+          buildRequest({
+            messages: [createUserMsg('next request with no auth')],
+          }),
+          mockState.lastExtensionContext!,
+        ),
+      ).rejects.toThrow('No configured credentials');
+      expect(mockState.inFlightModel).toBeUndefined();
+      expect(mockState.inFlightModelRef).toBeUndefined();
+    });
+  });
+
+  describe('Pi 1.9.1 system prompt <model> section rewriting', () => {
+    const createSystemMsg = (
+      sections?: SystemMessage['sections'],
+      extra: Partial<SystemMessage> = {},
+    ): SystemMessage => ({
+      role: 'system',
+      content: '',
+      ...(sections ? { sections } : {}),
+      timestamp: 1,
+      ...extra,
+    });
+
+    it('should render Pi-compatible <model> sections when name differs from or equals id', () => {
+      expect(
+        renderSystemPromptModelSection({
+          id: 'qwen/qwen4-35b-a3b',
+          name: 'Qwen4 35B A3B',
+          provider: 'openrouter',
+        }),
+      ).toBe(
+        '<model>\nYou are powered by the model Qwen4 35B A3B (id: qwen/qwen4-35b-a3b, provider: openrouter).\n</model>',
+      );
+      expect(
+        renderSystemPromptModelSection({
+          id: 'qwen4-35b',
+          name: 'qwen4-35b',
+          provider: 'llama.cpp',
+        }),
+      ).toBe(
+        '<model>\nYou are powered by the model qwen4-35b (provider: llama.cpp).\n</model>',
+      );
+    });
+
+    it('should rewrite leading router virtual <model> section to the routed physical model while preserving section order', () => {
+      const sys0 = createSystemMsg({
+        preamble: 'You are a coding assistant.',
+        model:
+          '<model>\nYou are powered by the model Router auto (id: auto, provider: router).\n</model>',
+        cwd: '<cwd>\n/repo\n</cwd>',
+      });
+      const user1 = createUserMsg('fix bug');
+      const messages: AgentMessage[] = [sys0, user1];
+
+      const rewritten = rewriteRoutedModelSection(messages, {
+        id: 'qwen/qwen4-35b-a3b',
+        name: 'Qwen4 35B A3B',
+        provider: 'openrouter',
+      });
+
+      expect(rewritten).toBeDefined();
+      expect(rewritten).toHaveLength(2);
+      const updatedHead = rewritten![0] as SystemMessage;
+      expect(Object.keys(updatedHead.sections!)).toEqual([
+        'preamble',
+        'model',
+        'cwd',
+      ]);
+      expect(updatedHead.sections!.model).toBe(
+        '<model>\nYou are powered by the model Qwen4 35B A3B (id: qwen/qwen4-35b-a3b, provider: openrouter).\n</model>',
+      );
+      // Original message object is not mutated
+      expect(sys0.sections!.model).toContain('provider: router');
+    });
+
+    it('should leave non-router, custom, or missing <model> sections untouched', () => {
+      const physicalMessages: AgentMessage[] = [
+        createSystemMsg({
+          preamble: 'You are a coding assistant.',
+          model:
+            '<model>\nYou are powered by the model Claude Opus 5.5 (id: claude-opus-5-5, provider: anthropic).\n</model>',
+        }),
+      ];
+      expect(
+        rewriteRoutedModelSection(physicalMessages, {
+          id: 'gpt-6.2-sol',
+          name: 'GPT-6.2 Sol',
+          provider: 'openai',
+        }),
+      ).toBeUndefined();
+
+      const customMessages: AgentMessage[] = [
+        createSystemMsg({
+          model: '<model>\nCustom identity override.\n</model>',
+        }),
+      ];
+      expect(
+        rewriteRoutedModelSection(customMessages, {
+          id: 'gpt-6.2-sol',
+          name: 'GPT-6.2 Sol',
+          provider: 'openai',
+        }),
+      ).toBeUndefined();
+
+      const noModelSection: AgentMessage[] = [
+        createSystemMsg({ preamble: 'Base prompt' }),
+      ];
+      expect(
+        rewriteRoutedModelSection(noModelSection, {
+          id: 'gpt-6.2-sol',
+          name: 'GPT-6.2 Sol',
+          provider: 'openai',
+        }),
+      ).toBeUndefined();
+    });
+
+    it('should collapse consecutive virtual profile switches cleanly and keep non-empty tool patches', () => {
+      const messages: AgentMessage[] = [
+        createSystemMsg({
+          preamble: 'Base',
+          model:
+            '<model>\nYou are powered by the model Router auto (id: auto, provider: router).\n</model>',
+        }),
+        createUserMsg('turn 1'),
+        createSystemMsg({
+          model:
+            '<model>\nYou are powered by the model Router deep (id: deep, provider: router).\n</model>',
+        }),
+        createUserMsg('turn 2'),
+        createSystemMsg(
+          {
+            model:
+              '<model>\nYou are powered by the model Router cheap (id: cheap, provider: router).\n</model>',
+            rules: '<rules>\n- Extra rule\n</rules>',
+          },
+          { toolsRemoved: [{ name: 'bash' }] },
+        ),
+      ];
+
+      const rewritten = rewriteRoutedModelSection(messages, {
+        id: 'claude-opus-5-5',
+        name: 'Claude Opus 5.5',
+        provider: 'anthropic',
+      })!;
+
+      // Empty virtual-only patch at index 2 is dropped; non-empty patch at index 4 keeps rules & toolsRemoved
+      expect(rewritten).toHaveLength(4);
+      expect((rewritten[0] as SystemMessage).sections!.model).toBe(
+        '<model>\nYou are powered by the model Claude Opus 5.5 (id: claude-opus-5-5, provider: anthropic).\n</model>',
+      );
+      const keptPatch = rewritten[3] as SystemMessage;
+      expect(keptPatch.sections).toEqual({
+        rules: '<rules>\n- Extra rule\n</rules>',
+      });
+      expect(keptPatch.toolsRemoved).toEqual([{ name: 'bash' }]);
+    });
+
+    it('should omit redundant router patch when switching from a physical model to a router profile that selects the same physical model', () => {
+      const sonnetSection =
+        '<model>\nYou are powered by the model Claude Sonnet 5.5 (id: claude-sonnet-5-5, provider: anthropic).\n</model>';
+      const messages: AgentMessage[] = [
+        createSystemMsg({
+          preamble: 'Base',
+          model: sonnetSection,
+        }),
+        createUserMsg('turn 1'),
+        createSystemMsg({
+          model:
+            '<model>\nYou are powered by the model Router auto (id: auto, provider: router).\n</model>',
+        }),
+        createUserMsg('turn 2'),
+      ];
+
+      // Same physical model: drops the empty virtual patch to keep prompt cache intact
+      const sameModel = rewriteRoutedModelSection(messages, {
+        id: 'claude-sonnet-5-5',
+        name: 'Claude Sonnet 5.5',
+        provider: 'anthropic',
+      })!;
+      expect(sameModel).toHaveLength(3);
+      expect((sameModel[0] as SystemMessage).sections!.model).toBe(
+        sonnetSection,
+      );
+
+      // Different physical model: keeps sys0 untouched and updates the mid-convo patch
+      const differentModel = rewriteRoutedModelSection(messages, {
+        id: 'gpt-6.2-sol',
+        name: 'GPT-6.2 Sol',
+        provider: 'openai',
+      })!;
+      expect(differentModel).toHaveLength(4);
+      expect((differentModel[0] as SystemMessage).sections!.model).toBe(
+        sonnetSection,
+      );
+      expect((differentModel[2] as SystemMessage).sections!.model).toBe(
+        '<model>\nYou are powered by the model GPT-6.2 Sol (id: gpt-6.2-sol, provider: openai).\n</model>',
+      );
+    });
+
+    it('should respect an explicit null model-section removal before a trailing virtual patch', () => {
+      const messages: AgentMessage[] = [
+        createSystemMsg({
+          preamble: 'Base',
+          model:
+            '<model>\nYou are powered by the model Router auto (id: auto, provider: router).\n</model>',
+        }),
+        createSystemMsg({ model: null }),
+        createSystemMsg({
+          model:
+            '<model>\nYou are powered by the model Router deep (id: deep, provider: router).\n</model>',
+        }),
+      ];
+
+      const rewritten = rewriteRoutedModelSection(messages, {
+        id: 'gemini-4-neon',
+        name: 'Gemini 4 Neon',
+        provider: 'google-ai-ultra',
+      })!;
+
+      expect(rewritten).toHaveLength(3);
+      expect((rewritten[0] as SystemMessage).sections!.model).toContain(
+        'Router auto',
+      );
+      expect((rewritten[1] as SystemMessage).sections!.model).toBeNull();
+      expect((rewritten[2] as SystemMessage).sections!.model).toBe(
+        '<model>\nYou are powered by the model Gemini 4 Neon (id: gemini-4-neon, provider: google-ai-ultra).\n</model>',
       );
     });
   });

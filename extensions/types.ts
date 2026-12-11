@@ -9,12 +9,15 @@ import type {
   Model,
 } from '@earendil-works/pi-ai';
 import type {
+  ContextEventResult,
+  ContextWithSystemEvent,
   ExtensionAPI,
   ExtensionContext,
   ExtensionUIDialogOptions,
   ModelRoute,
   ModelRouteReason,
   ModelRouteRequest,
+  SystemPromptModel,
   UsageRecord,
   VirtualModelDefinition,
 } from '@earendil-works/pi-coding-agent';
@@ -24,9 +27,12 @@ export type {
   ClassifierContext,
   ClassifierModel,
   ClassifierResult,
+  ContextEventResult,
+  ContextWithSystemEvent,
   ModelRoute,
   ModelRouteReason,
   ModelRouteRequest,
+  SystemPromptModel,
   UsageRecord,
 };
 
@@ -220,6 +226,13 @@ export interface RouterExtensionAPI<
       event: RouterAfterProviderResponseEvent,
       ctx: TCtx,
     ) => Promise<void> | void,
+  ): void;
+  on(
+    event: 'context_with_system',
+    handler: (
+      event: ContextWithSystemEvent,
+      ctx: TCtx,
+    ) => Promise<ContextEventResult | void> | ContextEventResult | void,
   ): void;
 }
 

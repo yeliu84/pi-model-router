@@ -11,6 +11,7 @@ import {
   type RouterTier,
   type CustomSessionEntry,
   type ModelCooldownEntry,
+  type SystemPromptModel,
   type UsageRecord,
 } from './types';
 import {
@@ -36,6 +37,7 @@ import {
   extractTrailingBranchUsageCost,
   resetCountedMessageCosts,
   applyProviderResponseCooldown,
+  rewriteRoutedModelSection,
 } from './provider';
 
 const routerExtension = <
@@ -62,11 +64,17 @@ const routerExtension = <
     lastConfigWarnings: [] as string[],
     modelCooldowns: new Map<string, ModelCooldownEntry>(),
     inFlightModelRef: undefined as string | undefined,
+    inFlightModel: undefined as SystemPromptModel | undefined,
   };
   let lastPersistedSnapshot: string | undefined;
   let isInitialized = false;
   let isInternalModelSwitch = false;
   let internalThinkingChangeDepth = 0;
+
+  const clearInFlightModel = () => {
+    state.inFlightModelRef = undefined;
+    state.inFlightModel = undefined;
+  };
 
   const scheduleThinkingEchoRelease = () => {
     setTimeout(() => {
@@ -267,13 +275,14 @@ const routerExtension = <
         ctx.ui.notify(`Unknown router profile: ${profileName}`, 'error');
         return false;
       }
-      if (ctx.model && ctx.model.provider !== 'router') {
-        state.lastNonRouterModel = `${ctx.model.provider}/${ctx.model.id}`;
-      }
+      const previousModel = ctx.model;
       const success = await setModelInternally(routerModel, ctx);
       if (!success) {
         ctx.ui.notify(`Failed to switch to router/${profileName}`, 'error');
         return false;
+      }
+      if (previousModel && previousModel.provider !== 'router') {
+        state.lastNonRouterModel = `${previousModel.provider}/${previousModel.id}`;
       }
       // Drain trailing branch usage under the previous enabled state so non-router
       // entries never leak into router spend when enabling the router.
@@ -315,7 +324,7 @@ const routerExtension = <
     state.widgetEnabled = false;
     state.debugHistory = [];
     state.accumulatedCost = 0;
-    state.inFlightModelRef = undefined;
+    clearInFlightModel();
     lastPersistedSnapshot = undefined;
     resetCountedMessageCosts();
     state.lastNonRouterModel =
@@ -469,9 +478,7 @@ const routerExtension = <
 
   pi.on('session_compact', handleUsageEvent);
 
-  pi.on('agent_end', () => {
-    state.inFlightModelRef = undefined;
-  });
+  pi.on('agent_end', clearInFlightModel);
 
   pi.on('turn_start', async (_event, ctx) => {
     ensureInitializedFromContext(ctx);
@@ -479,13 +486,26 @@ const routerExtension = <
       ctx.model && ctx.model.provider !== 'router'
         ? `${ctx.model.provider}/${ctx.model.id}`
         : undefined;
+    state.inFlightModel = undefined;
     syncTrailingBranchUsage(ctx);
     actions.registerRouterProvider();
+  });
+
+  pi.on('context_with_system', (event, ctx) => {
+    if (ctx.model?.provider !== 'router' || !state.inFlightModel) {
+      return undefined;
+    }
+    const messages = rewriteRoutedModelSection(
+      event.messages,
+      state.inFlightModel,
+    );
+    return messages ? { messages } : undefined;
   });
 
   pi.on('model_select', async (event, ctx) => {
     ensureInitializedFromContext(ctx);
     if (!isInitialized || isInternalModelSwitch) return;
+    clearInFlightModel();
     syncTrailingBranchUsage(ctx);
     if (event.model.provider === 'router') {
       const profileName = resolveProfileName(
@@ -512,7 +532,7 @@ const routerExtension = <
   });
 
   pi.on('turn_end', async (event, ctx) => {
-    state.inFlightModelRef = undefined;
+    clearInFlightModel();
     if (
       isObjectRecord(event) &&
       isObjectRecord(event.message) &&

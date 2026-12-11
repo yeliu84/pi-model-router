@@ -16,9 +16,10 @@ The router is organized into **Profiles** (e.g., `balanced`, `cheap`, `deep`). E
 
 The extension uses `pi.registerVirtualModel` (and `pi.unregisterVirtualModel`) to register each configured profile under the `router` provider (`router/<profile>`). Pi cleanly separates **Selection** (`model_change` entries keep `router/<profile>`) from **Dispatch** (each assistant message records the physical `provider`, `model`, and `thinkingLevel`). This provides:
 
-- Native footer display (`profile • level → physical-model • level`) and per-physical-model cost breakdown in `/session`.
+- Native footer display (`profile • level → physical-model • level`) and per-physical-model cost breakdown in `/session` and `/export`.
 - Safe conversation replay across different physical models and providers.
 - Native pre-request auto-compaction when routing to a physical model whose context window is smaller than the current transcript.
+- Accurate Pi `1.9.1+` `<model>` system prompt identity via `context_with_system`: replaces Pi's virtual `router/<profile>` model section with the routed physical model's real name, ID, and provider (collapsing virtual-only profile switches and omitting redundant patches when routing to the previously active physical model to preserve prompt caches).
 
 ## Routing Decision Flow
 

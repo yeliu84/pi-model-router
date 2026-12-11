@@ -1,8 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
+import type {
+  AgentMessage,
+  ThinkingLevel,
+} from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
 import type {
+  ContextEventResult,
+  ContextWithSystemEvent,
   CustomSessionEntry,
   RouterAfterProviderResponseEvent,
   RouterExtensionAPI,
@@ -88,7 +93,8 @@ type MockCtx = ReturnType<typeof buildMockCtx>;
 
 type FullRouterEvent = RouterModelSelectEvent &
   RouterThinkingLevelSelectEvent &
-  RouterAfterProviderResponseEvent & {
+  RouterAfterProviderResponseEvent &
+  ContextWithSystemEvent & {
     message?: {
       role?: string;
       provider?: string;
@@ -109,12 +115,12 @@ type FullRouterEvent = RouterModelSelectEvent &
 type RegisteredHandler = (
   event: FullRouterEvent,
   ctx: MockCtx,
-) => Promise<void> | void;
+) => Promise<ContextEventResult | void> | ContextEventResult | void;
 
 type TriggerHandler = (
   event: Partial<FullRouterEvent>,
   ctx: MockCtx,
-) => Promise<void> | void;
+) => Promise<ContextEventResult | void> | ContextEventResult | void;
 
 const createMockPi = (eventListeners: Record<string, TriggerHandler[]>) => ({
   registerVirtualModel: vi.fn<
@@ -122,7 +128,9 @@ const createMockPi = (eventListeners: Record<string, TriggerHandler[]>) => ({
   >(() => {}),
   unregisterVirtualModel: vi.fn(() => {}),
   registerProvider: vi.fn(() => {}),
-  registerCommand: vi.fn(() => {}),
+  registerCommand: vi.fn<RouterExtensionAPI<MockCtx>['registerCommand']>(
+    () => {},
+  ),
   setModel: vi.fn(async () => true),
   setThinkingLevel: vi.fn((_level: ThinkingLevel) => {}),
   appendEntry: vi.fn(() => {}),
@@ -131,6 +139,8 @@ const createMockPi = (eventListeners: Record<string, TriggerHandler[]>) => ({
     (eventListeners[event] ??= []).push((partialEvent, ctx) =>
       handler(
         {
+          type: 'context_with_system',
+          messages: [] as AgentMessage[],
           model: { provider: 'router', id: 'balanced' },
           level: 'off',
           status: 200,
@@ -152,9 +162,11 @@ describe('index.ts (orchestrator)', () => {
     ctx: MockCtx,
     payload: Partial<FullRouterEvent> = {},
   ) => {
+    let result: ContextEventResult | void = undefined;
     for (const handler of eventListeners[eventName] ?? []) {
-      await handler(payload, ctx);
+      result = await handler(payload, ctx);
     }
+    return result;
   };
 
   beforeEach(() => {
@@ -519,31 +531,71 @@ describe('index.ts (orchestrator)', () => {
     });
 
     it('should refresh virtual model registration on turn_start when dynamic models (e.g. llama.cpp) load after session_start', async () => {
-      let dynamicModelLoaded = false;
+      let dynamicModelState: 'unloaded' | 'text-only' | 'reasoning-vision' =
+        'unloaded';
       routerExtension(mockPi);
 
       const mockCtx = buildMockCtx();
       mockCtx.modelRegistry.find = vi.fn(
         (provider: string, modelId: string) => {
           if (provider === 'openai' && modelId === 'gpt-4o') {
-            return dynamicModelLoaded
-              ? createTestModel({ provider, id: modelId, reasoning: true })
-              : undefined;
+            if (dynamicModelState === 'unloaded') return undefined;
+            if (dynamicModelState === 'text-only') {
+              return createTestModel({
+                provider,
+                id: modelId,
+                reasoning: false,
+                input: ['text'],
+              });
+            }
+            return createTestModel({
+              provider,
+              id: modelId,
+              reasoning: true,
+              input: ['text', 'image'],
+            });
           }
-          return createTestModel({ provider, id: modelId, reasoning: false });
+          return createTestModel({
+            provider,
+            id: modelId,
+            reasoning: false,
+            input: ['text'],
+          });
         },
       );
 
       await emit('session_start', mockCtx);
-      mockPi.registerVirtualModel.mockClear();
-      dynamicModelLoaded = true;
-      await emit('turn_start', mockCtx);
+      // Before dynamic model loads, fall back to configured defaults instead of locking to 'off'
+      expect(mockPi.registerVirtualModel).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          provider: 'router',
+          id: 'balanced',
+          thinkingLevels: ['off', 'low', 'medium', 'high'],
+          input: ['text', 'image'],
+        }),
+      );
 
+      mockPi.registerVirtualModel.mockClear();
+      dynamicModelState = 'text-only';
+      await emit('turn_start', mockCtx);
+      expect(mockPi.registerVirtualModel).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: 'router',
+          id: 'balanced',
+          thinkingLevels: ['off'],
+          input: ['text'],
+        }),
+      );
+
+      mockPi.registerVirtualModel.mockClear();
+      dynamicModelState = 'reasoning-vision';
+      await emit('turn_start', mockCtx);
       expect(mockPi.registerVirtualModel).toHaveBeenCalledWith(
         expect.objectContaining({
           provider: 'router',
           id: 'balanced',
           thinkingLevels: ['off', 'low', 'medium', 'high'],
+          input: ['text', 'image'],
         }),
       );
     });
@@ -1010,6 +1062,117 @@ describe('index.ts (orchestrator)', () => {
       await emit('turn_start', mockCtx);
       await emit('turn_end', mockCtx);
       expect(mockPi.appendEntry).not.toHaveBeenCalled();
+    });
+
+    it('should rewrite Pi 1.9.1 <model> system prompt section in context_with_system to the routed physical model and clear it on turn_end', async () => {
+      routerExtension(mockPi);
+      const mockCtx = buildMockCtx();
+      mockCtx.modelRegistry.find = vi.fn((provider: string, modelId: string) =>
+        createTestModel({
+          provider,
+          id: modelId,
+          name:
+            modelId === 'gpt-4o'
+              ? 'GPT-4o'
+              : modelId === 'gpt-4o-mini'
+                ? 'GPT-4o Mini'
+                : 'Router balanced',
+        }),
+      );
+
+      await emit('session_start', mockCtx);
+      const vmDef = mockPi.registerVirtualModel.mock.lastCall![0];
+
+      const systemMsg: AgentMessage = {
+        role: 'system',
+        content: '',
+        sections: {
+          preamble: 'You are a coding assistant.',
+          model:
+            '<model>\nYou are powered by the model Router balanced (id: balanced, provider: router).\n</model>',
+          cwd: '<cwd>\n/mock/cwd\n</cwd>',
+        },
+        timestamp: 1,
+      };
+      const userMsg: AgentMessage = {
+        role: 'user',
+        content: 'design the architecture',
+        timestamp: 2,
+      };
+
+      // Before routing, context_with_system is a no-op
+      expect(
+        await emit('context_with_system', mockCtx, {
+          messages: [systemMsg, userMsg],
+        }),
+      ).toBeUndefined();
+
+      await emit('turn_start', mockCtx);
+      await vmDef.route(
+        {
+          model: createTestModel({ provider: 'router', id: 'balanced' }),
+          thinkingLevel: 'medium',
+          reason: 'user',
+          messages: [userMsg],
+        },
+        mockCtx,
+      );
+
+      const transformed = await emit('context_with_system', mockCtx, {
+        messages: [systemMsg, userMsg],
+      });
+      expect(transformed).toBeDefined();
+      const rewrittenHead = transformed!.messages![0];
+      expect(rewrittenHead.role).toBe('system');
+      if (rewrittenHead.role === 'system') {
+        expect(rewrittenHead.sections?.model).toBe(
+          '<model>\nYou are powered by the model GPT-4o (id: gpt-4o, provider: openai).\n</model>',
+        );
+      }
+
+      // Non-router active model skips rewriting
+      const nonRouterCtx = {
+        ...mockCtx,
+        model: { provider: 'openai', id: 'gpt-4o' },
+      };
+      expect(
+        await emit('context_with_system', nonRouterCtx, {
+          messages: [systemMsg, userMsg],
+        }),
+      ).toBeUndefined();
+
+      // After turn_end clears inFlightModel, context_with_system becomes a no-op again
+      await emit('turn_end', mockCtx);
+      expect(
+        await emit('context_with_system', mockCtx, {
+          messages: [systemMsg, userMsg],
+        }),
+      ).toBeUndefined();
+    });
+
+    it('should not overwrite lastNonRouterModel when switchToRouterProfile fails via setModel', async () => {
+      routerExtension(mockPi);
+      const mockCtx = buildMockCtx();
+      mockCtx.model = { provider: 'anthropic', id: 'claude-sonnet-5-5' };
+      await emit('session_start', mockCtx);
+
+      // Now try switching from a different non-router model when setModel rejects/returns false
+      mockCtx.model = { provider: 'openai', id: 'gpt-6.2-sol' };
+      mockPi.setModel.mockResolvedValueOnce(false);
+      const registeredRouterCmd = mockPi.registerCommand.mock.calls.find(
+        ([name]) => name === 'router',
+      )![1];
+      await registeredRouterCmd.handler('profile balanced', mockCtx);
+
+      // lastNonRouterModel remains anthropic/claude-sonnet-5-5, not openai/gpt-6.2-sol
+      mockCtx.ui.notify.mockClear();
+      await registeredRouterCmd.handler('status', mockCtx);
+      expect(mockCtx.ui.notify).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'Last non-router model: anthropic/claude-sonnet-5-5',
+        ),
+        'info',
+      );
     });
   });
 });

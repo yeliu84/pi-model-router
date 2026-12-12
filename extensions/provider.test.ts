@@ -414,6 +414,68 @@ describe('provider.ts (virtual models)', () => {
       ]);
     });
 
+    it('should update virtual model thinkingLevels and clamp routes when a llama.cpp model loads with Pi 1.10.0 chat_template_caps effort levels', async () => {
+      let llamaLoaded = false;
+      mockState.currentConfig.profiles.balanced = {
+        high: { model: 'llama.cpp/Qwen3.8-35B', thinking: 'xhigh' },
+        medium: { model: 'llama.cpp/Qwen3.8-35B', thinking: 'medium' },
+        low: { model: 'llama.cpp/Qwen3.8-35B', thinking: 'low' },
+      };
+      mockState.currentModelRegistry = {
+        find: (provider: string, modelId: string) =>
+          provider === 'llama.cpp' && modelId === 'Qwen3.8-35B'
+            ? createTestModel({
+                provider,
+                id: modelId,
+                reasoning: llamaLoaded,
+                ...(llamaLoaded
+                  ? {
+                      thinkingLevelMap: {
+                        minimal: null,
+                        low: 'low',
+                        medium: 'medium',
+                        high: null,
+                        xhigh: 'xhigh',
+                        max: null,
+                      },
+                    }
+                  : {}),
+              })
+            : undefined,
+        hasConfiguredAuth: () => true,
+      };
+      mockState.lastExtensionContext = {
+        modelRegistry: mockState.currentModelRegistry,
+      };
+
+      expect(registerBalancedVm().thinkingLevels).toEqual(['off']);
+
+      llamaLoaded = true;
+      const vm = registerBalancedVm();
+      expect(vm.thinkingLevels).toEqual(['off', 'low', 'medium', 'xhigh']);
+
+      const xhighRoute = await vm.route(
+        buildRequest({
+          thinkingLevel: 'xhigh',
+          messages: [createUserMsg('architect the subsystem')],
+        }),
+        mockState.lastExtensionContext,
+      );
+      expect(xhighRoute.thinkingLevel).toBe('xhigh');
+
+      (
+        mockActions.getThinkingOverride as ReturnType<typeof vi.fn>
+      ).mockReturnValueOnce('high');
+      const clampedRoute = await vm.route(
+        buildRequest({
+          thinkingLevel: 'high',
+          messages: [createUserMsg('architect the subsystem again')],
+        }),
+        mockState.lastExtensionContext,
+      );
+      expect(clampedRoute.thinkingLevel).toBe('medium');
+    });
+
     it('should route user requests and return physical model, clamped thinkingLevel, and branch state', async () => {
       const vm = registerBalancedVm();
 

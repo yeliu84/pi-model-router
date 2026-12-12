@@ -387,7 +387,7 @@ export const normalizeConfig = (
   }
 
   const phaseBias =
-    typeof raw.phaseBias === 'number'
+    typeof raw.phaseBias === 'number' && Number.isFinite(raw.phaseBias)
       ? Math.max(0, Math.min(1, raw.phaseBias))
       : 0.5;
 
@@ -681,15 +681,11 @@ export const clampThinkingLevel = (
   allowOff = true,
 ): ThinkingLevel => {
   if (!supported) return requested;
-  if (requested === 'off') {
-    return allowOff
-      ? 'off'
-      : (THINKING_LEVELS.find((l) => l !== 'off' && supported.includes(l)) ??
-          'off');
-  }
+  if (requested === 'off' && allowOff) return 'off';
 
   const reqIdx = THINKING_LEVELS.indexOf(requested);
-  for (let i = reqIdx; i >= 0; i--) {
+  if (reqIdx < 0) return 'off';
+  for (let i = reqIdx; i >= 1; i--) {
     if (supported.includes(THINKING_LEVELS[i])) return THINKING_LEVELS[i];
   }
   for (let i = reqIdx + 1; i < THINKING_LEVELS.length; i++) {

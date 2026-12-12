@@ -705,6 +705,16 @@ describe('config.ts', () => {
         'off',
       );
     });
+
+    it('should never clamp a non-off request down to off when supported explicitly includes off alongside reasoning levels', () => {
+      expect(
+        clampThinkingLevel('minimal', ['off', 'low', 'medium', 'xhigh'], true),
+      ).toBe('low');
+      expect(
+        clampThinkingLevel('minimal', ['off', 'low', 'medium', 'xhigh'], false),
+      ).toBe('low');
+      expect(clampThinkingLevel('medium', ['off'], true)).toBe('off');
+    });
   });
 
   describe('normalizeConfig – classifier config variants', () => {
@@ -773,8 +783,9 @@ describe('config.ts', () => {
       expect(resObj.warnings).toEqual([]);
     });
 
-    it('should reject non-finite numbers for maxSessionBudget, contextWindow, and maxTokens', () => {
+    it('should reject non-finite numbers for phaseBias, maxSessionBudget, contextWindow, and maxTokens', () => {
       const { config, warnings } = normalizeConfig({
+        phaseBias: Number.NaN,
         maxSessionBudget: Number.POSITIVE_INFINITY,
         models: {
           alias: {
@@ -793,6 +804,7 @@ describe('config.ts', () => {
           },
         },
       });
+      expect(config.phaseBias).toBe(0.5);
       expect(config.maxSessionBudget).toBeUndefined();
       expect(config.models?.alias.contextWindow).toBeUndefined();
       expect(config.models?.alias.maxTokens).toBeUndefined();

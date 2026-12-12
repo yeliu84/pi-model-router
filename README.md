@@ -56,7 +56,7 @@ Copy the example config to one of:
   "maxSessionBudget": 1.0,
   "profiles": {
     "auto": {
-      "high": { "model": "openai/gpt-6.2-astra", "thinking": "high" },
+      "high": { "model": "openai/gpt-6.3-astra", "thinking": "high" },
       "medium": { "model": "openai/gpt-6.2-sol", "thinking": "medium" },
       "low": { "model": "openai/gpt-6-luna", "thinking": "low" }
     }
@@ -81,7 +81,7 @@ Copy the example config to one of:
 
 #### 1. Using Pi's built-in `/llama` integration
 
-If you connect a running `llama-server` instance in Pi via `/llama` or `LLAMA_BASE_URL` (defaulting to `http://127.0.0.1:9931` in Pi `1.6.0`+; Pi `1.8.0`+ discovers unloaded models from the Hugging Face cache and `--models-dir` with their trained `context_length` when router autoloading is enabled, and Pi `1.9.0`+ populates `LLAMA_BASE_URL` models at startup and ranks loaded models/presets above `hf cache` duplicates and draft models), Pi registers its models under the `llama.cpp` provider. Reference them in `model-router.json` as `"llama.cpp/<model-id>"` (model IDs containing slashes, such as HuggingFace repo names, are supported):
+If you connect a running `llama-server` instance in Pi via `/llama` or `LLAMA_BASE_URL` (defaulting to `http://127.0.0.1:9931` in Pi `1.6.0`+; Pi `1.8.0`+ discovers unloaded models from the Hugging Face cache and `--models-dir` with their trained `context_length` when router autoloading is enabled, Pi `1.9.0`+ populates `LLAMA_BASE_URL` models at startup and ranks loaded models/presets above `hf cache` duplicates and draft models, and Pi `1.10.0`+ reads per-model thinking effort levels from `chat_template_caps.reasoning_effort_levels` across loaded, sleeping, and previously loaded models), Pi registers its models under the `llama.cpp` provider. Reference them in `model-router.json` as `"llama.cpp/<model-id>"` (model IDs containing slashes, such as HuggingFace repo names, are supported):
 
 ```json
 {

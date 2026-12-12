@@ -7,10 +7,10 @@
   "maxSessionBudget": 1.0,
   "models": {
     "astra": {
-      "model": "openai/gpt-6.2-astra",
+      "model": "openai/gpt-6.3-astra",
       "contextWindow": 272000,
       "maxTokens": 128000,
-      "thinkingLevels": ["xhigh", "high", "medium", "low"]
+      "thinkingLevels": ["max", "xhigh", "high", "medium", "low"]
     },
     "sol": {
       "model": "openai/gpt-6.2-sol",

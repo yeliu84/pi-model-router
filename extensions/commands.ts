@@ -75,6 +75,7 @@ export const registerCommands = <
       strict?: boolean,
     ) => Promise<boolean>;
     syncPiThinkingLevel: (level: ThinkingLevel | undefined) => void;
+    registerRouterProvider?: () => void;
     syncTrailingUsage?: (ctx: TCtx, options?: { persist?: boolean }) => void;
   },
 ) => {
@@ -162,6 +163,7 @@ export const registerCommands = <
       ctx.ui.notify('Usage: /router status (no arguments)', 'error');
       return;
     }
+    actions.registerRouterProvider?.();
     actions.syncTrailingUsage?.(ctx);
     const names = profileNames(state.currentConfig).join(', ');
     const cooldownSummary = formatCooldownSummary(state.modelCooldowns);
@@ -381,13 +383,19 @@ export const registerCommands = <
       nextLevel,
     );
 
+    actions.registerRouterProvider?.();
     actions.persistState();
     actions.updateStatus(ctx);
     const activeDecision =
       state.lastDecision?.profile === currentProfile
         ? state.lastDecision
         : undefined;
-    if (tier === 'all' || !activeDecision || activeDecision.tier === tier) {
+    if (
+      state.routerEnabled &&
+      ctx.model?.provider === 'router' &&
+      ctx.model.id === currentProfile &&
+      (tier === 'all' || !activeDecision || activeDecision.tier === tier)
+    ) {
       const restoredLevel = activeDecision
         ? (state.currentConfig.profiles[currentProfile]?.[activeDecision.tier]
             ?.thinking ?? activeDecision.tier)

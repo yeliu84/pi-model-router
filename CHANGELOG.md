@@ -2,6 +2,19 @@
 
 All notable changes to `@yeliu84/pi-model-router` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- Updated peer-tested Pi packages to `1.10.0` (including full compatibility with Pi `1.10.0`'s `gpt-6.3-astra` models, `llama.cpp` chat-template reasoning effort levels via `chat_template_caps.reasoning_effort_levels`, Qwen Token Plan `off`-level support, and updated `before_agent_start` `<model>` prompt options).
+- Updated `model-router.example.json` and `README.md` to showcase `openai/gpt-6.3-astra` and document Pi `1.10.0`'s `llama.cpp` chat-template thinking levels.
+
+### Fixed
+
+- Refreshed virtual model registration (`thinkingLevels`, `contextWindow`, `maxTokens`, and `input`) immediately on `model_select`, `/router thinking`, and `/router status` so dynamic catalog updates (such as Pi `1.10.0` `llama.cpp` models loaded via `/llama` or finishing background startup discovery) take effect before the next turn and before `pi.setThinkingLevel()` clamps against the virtual model.
+- Prevented `/router thinking` from mutating Pi's active thinking level when the router is disabled or a non-router physical model is selected.
+- Prevented `clampThinkingLevel` from clamping a non-`'off'` request (such as `'minimal'`) down to `'off'` when `supported` explicitly includes `'off'` alongside reasoning levels, and rejected non-finite `phaseBias` values (`NaN` / `Infinity`) in `normalizeConfig`.
+
 ## [0.5.11] - 2026-12-11
 
 ### Changed

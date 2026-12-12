@@ -104,6 +104,7 @@ const setupCommand = (
     ensureValidActiveRouterProfile: vi.fn(),
     switchToRouterProfile: vi.fn().mockResolvedValue(true),
     syncPiThinkingLevel: vi.fn(),
+    registerRouterProvider: vi.fn(),
     ...(options.syncTrailingUsage
       ? { syncTrailingUsage: options.syncTrailingUsage }
       : {}),
@@ -613,6 +614,36 @@ describe('commands.ts', () => {
         'No recent routing decision to fix.',
         'warning',
       );
+    });
+
+    it('should refresh virtual model registration before syncing thinking level in /router thinking and on /router status, and skip Pi sync when router is inactive', async () => {
+      const { state, actions, ctx, cmd } = setupCommand();
+      const order: string[] = [];
+      actions.registerRouterProvider.mockImplementation(() => {
+        order.push('register');
+      });
+      actions.syncPiThinkingLevel.mockImplementation(() => {
+        order.push('syncThinking');
+      });
+
+      await cmd.handler('thinking xhigh', ctx);
+      expect(order).toEqual(['register', 'syncThinking']);
+
+      actions.registerRouterProvider.mockClear();
+      await cmd.handler('status', ctx);
+      expect(actions.registerRouterProvider).toHaveBeenCalledTimes(1);
+
+      // When router is disabled / on a physical model, /router thinking updates profile config without mutating Pi's active model thinking level
+      state.routerEnabled = false;
+      ctx.model = { provider: 'anthropic', id: 'claude-opus-5-5' };
+      actions.syncPiThinkingLevel.mockClear();
+      await cmd.handler('thinking off', ctx);
+      expect(state.thinkingByProfile.balanced).toEqual({
+        high: 'off',
+        medium: 'off',
+        low: 'off',
+      });
+      expect(actions.syncPiThinkingLevel).not.toHaveBeenCalled();
     });
   });
 });

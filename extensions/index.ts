@@ -523,6 +523,7 @@ const routerExtension = <
       scheduleThinkingEchoRelease();
       state.routerEnabled = true;
       state.selectedProfile = profileName;
+      actions.registerRouterProvider();
     } else {
       state.routerEnabled = false;
       state.lastNonRouterModel = `${event.model.provider}/${event.model.id}`;

@@ -1174,5 +1174,50 @@ describe('index.ts (orchestrator)', () => {
         'info',
       );
     });
+
+    it('should refresh virtual model registration on model_select when switching onto a router profile after catalog changes', async () => {
+      routerExtension(mockPi);
+      const mockCtx = buildMockCtx();
+      mockCtx.model = { provider: 'openai', id: 'gpt-4o' };
+      let catalogLoaded = false;
+      mockCtx.modelRegistry.find = vi.fn(
+        (provider: string, modelId: string) => {
+          if (provider === 'router' && modelId === 'balanced') {
+            return createTestModel({ provider: 'router', id: 'balanced' });
+          }
+          if (!catalogLoaded) return undefined;
+          return createTestModel({
+            provider,
+            id: modelId,
+            input: ['text'],
+          });
+        },
+      );
+
+      await emit('session_start', mockCtx);
+      expect(mockPi.registerVirtualModel).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          provider: 'router',
+          id: 'balanced',
+          input: ['text', 'image'],
+        }),
+      );
+
+      // Background catalog refresh completes after session_start; user selects router/balanced via /model
+      catalogLoaded = true;
+      mockPi.registerVirtualModel.mockClear();
+      await emit('model_select', mockCtx, {
+        model: { provider: 'router', id: 'balanced' },
+      });
+
+      expect(mockPi.registerVirtualModel).toHaveBeenCalledTimes(1);
+      expect(mockPi.registerVirtualModel).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          provider: 'router',
+          id: 'balanced',
+          input: ['text'],
+        }),
+      );
+    });
   });
 });

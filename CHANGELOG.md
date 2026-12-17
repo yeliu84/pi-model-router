@@ -2,6 +2,24 @@
 
 All notable changes to `@yeliu84/pi-model-router` are documented in this file.
 
+## [0.6.0] - 2026-12-17
+
+### Added
+
+- Cache-aware routing: detects warm provider prompt caches across explicit cache-write and silent prefix-caching APIs (using Pi's `getPromptCacheTtlMs` with a 5-minute fallback, honoring `cache_warm` usage refreshes, and excluding post-compaction / `context_edit` cold prefixes), suppresses downgrades when rebuilding the full prefix on a cheaper model is estimated to cost more than a cached read on the warm model, scales native classifier downgrade hysteresis with warm cached context size (20k–100k tokens), and prefers warm cross-tier fallbacks on non-upgrades. Always bypassed by manual pins, custom rules, budget caps, explicit low-tier hints, upgrades, vision needs, cooldowns, and context limits.
+- Mid-run steering stickiness: preserves the active routed model and prompt cache across mid-tool-loop steering messages within an active agent run unless a pin, budget cap, custom rule, explicit tier hint, or image attachment requires switching.
+
+### Changed
+
+- Treated Pi's active session model (`ctx.model`) as the source of truth during `session_start` and `/tree` (`session_tree`) restore instead of overwriting it with a previously persisted router profile, while still restoring pins, thinking overrides, and profile metadata.
+- Improved `phaseBias` heuristic stickiness so short exploratory follow-ups remain in `planning` when appropriate.
+
+### Fixed
+
+- Unregistered virtual `router/*` models on `session_shutdown` (`reason: 'reload'`) to prevent stale registrations across extension reloads, encoded profile IDs safely in virtual model registration keys, avoided sticking to models removed from tier configs after `/router reload`, and flushed trailing usage while persisting and refreshing UI state cleanly on `/router reload`.
+- Hardened config normalization, config merging, thinking overrides, and persisted `router-state` restoration against `Object.prototype` keys (`__proto__`, `constructor`, `prototype`, `toString`, etc.), blank profile/alias names, malformed routing rules, malformed `RoutingDecision` / `pinByProfile` / `thinkingByProfile` entries, and non-finite `accumulatedCost` / `timestamp` values.
+- Attributed post-snapshot trailing branch usage during session restore using the snapshot's saved `enabled` state, cleared `routerEnabled` / `selectedProfile` when `model_select` targets an unknown router profile, and formatted unset `selectedProfile` cleanly in `/router profile`.
+
 ## [0.5.12] - 2026-12-11
 
 ### Changed

@@ -15,6 +15,7 @@ import {
   resolveThinkingLevels,
   collectProfileThinkingLevels,
   getUnsupportedTiers,
+  applyThinkingOverride,
   clampThinkingLevel,
   isObjectRecord,
   isThinkingLevel,
@@ -831,25 +832,7 @@ describe('config.ts', () => {
       );
     });
 
-    it('should default cacheAwareSwitching to true and preserve explicit false through merge and normalize', () => {
-      const defaulted = normalizeConfig({
-        profiles: { balanced: { medium: { model: 'openai/gpt-4o-mini' } } },
-      });
-      expect(defaulted.config.cacheAwareSwitching).toBe(true);
-
-      const disabled = normalizeConfig({
-        cacheAwareSwitching: false,
-        profiles: { balanced: { medium: { model: 'openai/gpt-4o-mini' } } },
-      });
-      expect(disabled.config.cacheAwareSwitching).toBe(false);
-
-      const merged = mergeConfig(defaulted.config, {
-        cacheAwareSwitching: false,
-      });
-      expect(merged.cacheAwareSwitching).toBe(false);
-    });
-
-    it('should reject Object.prototype keys in resolveModelRef, resolveProfileName, and config normalization', () => {
+    it('should reject Object.prototype keys, blank names, and malformed routing rules', () => {
       const models: Record<string, ModelDefinition> = {
         fast: { model: 'openai/gpt-4o-mini' },
       };
@@ -858,14 +841,22 @@ describe('config.ts', () => {
       });
 
       const raw = JSON.parse(
-        '{"models":{"__proto__":{"model":"openai/gpt-4o"},"fast":{"model":"openai/gpt-4o-mini"}},"profiles":{"__proto__":{"low":{"model":"openai/gpt-4o-mini"}},"balanced":{"low":{"model":"fast"}}}}',
+        '{"models":{"__proto__":{"model":"openai/gpt-4o"},"toString":{"model":"openai/gpt-4o"}," ":{"model":"openai/gpt-4o"},"fast":{"model":"openai/gpt-4o-mini"}},"profiles":{"__proto__":{"low":{"model":"openai/gpt-4o-mini"}},"toString":{"low":{"model":"openai/gpt-4o-mini"}},"":{"low":{"model":"openai/gpt-4o-mini"}},"balanced":{"low":{"model":"fast"}}},"rules":["bad",{"matches":"","tier":"high"},{"matches":[],"tier":"high"},{"matches":["ok",123],"tier":"high"},{"matches":"deploy","tier":"high"}]}',
       ) as Record<string, unknown>;
-      const { config } = normalizeConfig(raw);
+      const { config, warnings } = normalizeConfig(raw);
       expect(Object.keys(config.profiles)).toEqual(['balanced']);
       expect(Object.keys(config.models ?? {})).toEqual(['fast']);
+      expect(config.rules).toEqual([{ matches: 'deploy', tier: 'high' }]);
+      expect(warnings.length).toBeGreaterThanOrEqual(7);
       expect(resolveProfileName(config, 'toString')).toBeUndefined();
       expect(resolveProfileName(config, 'constructor')).toBeUndefined();
       expect(resolveProfileName(config, '__proto__')).toBeUndefined();
+
+      // applyThinkingOverride must never mutate Object.prototype methods
+      const overrides = {};
+      applyThinkingOverride(overrides, 'toString', 'all', 'high');
+      expect(Object.keys(overrides)).toEqual([]);
+      expect('high' in Object.prototype.toString).toBe(false);
     });
   });
 });

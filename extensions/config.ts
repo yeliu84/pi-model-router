@@ -44,7 +44,7 @@ export const isObjectRecord = (
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 export const isSafeObjectKey = (key: string): boolean =>
-  key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+  key.trim().length > 0 && key !== 'prototype' && !(key in Object.prototype);
 
 export const isThinkingLevel = (value: unknown): value is ThinkingLevel =>
   typeof value === 'string' && THINKING_LEVELS.includes(value as ThinkingLevel);
@@ -145,8 +145,6 @@ export const mergeConfig = (
     debug: override.debug ?? base.debug,
     autoPinFirstTurnDecision:
       override.autoPinFirstTurnDecision ?? base.autoPinFirstTurnDecision,
-    cacheAwareSwitching:
-      override.cacheAwareSwitching ?? base.cacheAwareSwitching,
     classifierModel: override.classifierModel ?? base.classifierModel,
     phaseBias: override.phaseBias ?? base.phaseBias,
     maxSessionBudget: override.maxSessionBudget ?? base.maxSessionBudget,
@@ -186,7 +184,10 @@ export const normalizeModelsMap = (
   if (!raw || !isObjectRecord(raw)) return result;
 
   for (const [alias, entry] of Object.entries(raw)) {
-    if (!isSafeObjectKey(alias)) continue;
+    if (!isSafeObjectKey(alias)) {
+      warnings.push(`Ignored invalid model alias "${alias}".`);
+      continue;
+    }
     if (!isObjectRecord(entry)) {
       warnings.push(
         `Ignored invalid model definition "${alias}": expected an object.`,
@@ -369,7 +370,10 @@ export const normalizeConfig = (
   const rawProfiles = isObjectRecord(raw.profiles) ? raw.profiles : {};
 
   for (const [name, profile] of Object.entries(rawProfiles)) {
-    if (!isSafeObjectKey(name)) continue;
+    if (!isSafeObjectKey(name)) {
+      warnings.push(`Ignored invalid profile name "${name}".`);
+      continue;
+    }
     const profileObj = isObjectRecord(profile) ? profile : undefined;
     const high = normalizeTierConfig(
       profileObj?.high,
@@ -411,23 +415,32 @@ export const normalizeConfig = (
   const rules: RoutingRule[] = [];
   if (Array.isArray(raw.rules)) {
     for (const rule of raw.rules) {
-      if (isObjectRecord(rule)) {
-        const matches = rule.matches;
-        const tier = rule.tier;
-        if (
-          (typeof matches === 'string' || Array.isArray(matches)) &&
-          isRouterTier(tier)
-        ) {
-          rules.push({
-            matches,
-            tier,
-            reason: typeof rule.reason === 'string' ? rule.reason : undefined,
-          });
-        } else {
-          warnings.push(
-            `Ignored invalid routing rule: ${JSON.stringify(rule)}`,
-          );
-        }
+      if (!isObjectRecord(rule)) {
+        warnings.push(`Ignored invalid routing rule: ${JSON.stringify(rule)}`);
+        continue;
+      }
+      const rawMatches = rule.matches;
+      const validStringMatch =
+        typeof rawMatches === 'string' && rawMatches.trim().length > 0
+          ? rawMatches
+          : undefined;
+      const validArrayMatches =
+        Array.isArray(rawMatches) &&
+        rawMatches.length > 0 &&
+        rawMatches.every(
+          (m): m is string => typeof m === 'string' && m.trim().length > 0,
+        )
+          ? rawMatches
+          : undefined;
+      const matches = validStringMatch ?? validArrayMatches;
+      if (matches !== undefined && isRouterTier(rule.tier)) {
+        rules.push({
+          matches,
+          tier: rule.tier,
+          reason: typeof rule.reason === 'string' ? rule.reason : undefined,
+        });
+      } else {
+        warnings.push(`Ignored invalid routing rule: ${JSON.stringify(rule)}`);
       }
     }
   }
@@ -489,10 +502,6 @@ export const normalizeConfig = (
         typeof raw.autoPinFirstTurnDecision === 'boolean'
           ? raw.autoPinFirstTurnDecision
           : false,
-      cacheAwareSwitching:
-        typeof raw.cacheAwareSwitching === 'boolean'
-          ? raw.cacheAwareSwitching
-          : true,
       classifierModel,
       phaseBias,
       maxSessionBudget,
@@ -675,8 +684,11 @@ export const applyThinkingOverride = (
   tier: RouterTier | 'all',
   level: ThinkingLevel | undefined,
 ): void => {
+  if (!isSafeObjectKey(profileName)) return;
   const targetTiers = tier === 'all' ? ROUTER_TIERS : [tier];
-  const profileThinking = (thinkingByProfile[profileName] ??= {});
+  const profileThinking = Object.hasOwn(thinkingByProfile, profileName)
+    ? thinkingByProfile[profileName]
+    : (thinkingByProfile[profileName] = {});
   for (const t of targetTiers) {
     if (level) profileThinking[t] = level;
     else delete profileThinking[t];

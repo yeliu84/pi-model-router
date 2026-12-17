@@ -5,16 +5,16 @@ Smart per-turn model router extension for the [pi-coding-agent](https://github.c
 ## What it does
 
 - **Native Virtual Models**: Registers each profile as a Pi [virtual model](https://pi.dev/docs/latest/virtual-models) (`router/<profile>`). Selection stays on the virtual model while each assistant message records the real physical model, preserving replay safety, native footer display, per-model `/session` & `/export` cost tracking, automatic pre-request compaction when routing to smaller-context models, and accurate Pi `1.9.1+` `<model>` system prompt identity (via `context_with_system`) for the routed physical model.
-- **Per-Turn & Request-Aware Routing**: Intelligently chooses between `high`, `medium`, and `low` tiers on new user turns, stays sticky on tool-result continuations to preserve prompt caches and thinking signatures, routes background `direct` requests (like compaction summaries) cleanly, and steps through fallback chains on retries.
+- **Per-Turn, Steering & Cache-Aware Routing**: Intelligently chooses between `high`, `medium`, and `low` tiers on new user turns, stays sticky across tool-result continuations and mid-run steering messages to preserve prompt caches and thinking signatures, avoids money-losing downgrades off warm prompt caches (including Pi `cache_warm` refreshes), routes background `direct` requests (like compaction summaries) cleanly, and steps through fallback chains on retries.
 - **Task-Aware Heuristics**: Detects planning vs. implementation vs. lightweight tasks using keyword analysis, word count, and conversation history.
 - **Advanced Controls**: Includes built-in support for:
   - **Native Classifier & LLM Intent Classification**: Supports Pi's native [decision models](https://pi.dev/docs/latest/models#use-decision-models) (`"auto"`, TypeSafe Jev, Radius decision models, GitHub Copilot `gpt-6-luna-decisions` & `microsoft-decision-1`, OpenCode Zen/Go `jev-1.13` / `jev-1.14` / `gemini-decision-1` / `gpt-6-luna-decision`, Baseten decision models, Cloudflare Clef / Clef Omni, OpenAI GPT-6 Luna, OpenRouter System One classifiers — with image input support — and `llama.cpp` decision/logprob classifiers) with probability-aware phase bias, as well as standard chat LLMs. Classifier token usage and cost are recorded via Pi's `pi.appendUsage()` API so they appear in Pi's footer, `/session` breakdown, and `/export` headers.
   - **Custom Rules**: Define keyword-based tier overrides for specific patterns (e.g., `deploy` → `high`).
   - **Cost Budgeting**: Set a session spend limit across assistant turns, classifier calls, tool usage, compaction, and branch summaries; high tier downgrades to medium once exceeded.
   - **Rate-Limit & Overflow-Aware Fallback Chains**: Automatically tracks provider `429` / `503` / `529` `Retry-After` cooldowns via Pi's `after_provider_response` hook to route around rate-limited models, preserves primary models across Pi's post-compaction context-overflow retries, and rotates through fallback chains on provider failures.
-- **Phase Memory**: Biased stickiness to keep you in the same tier during multi-turn planning or implementation work.
+- **Phase Memory**: Biased stickiness (including warm-cache classifier hysteresis) to keep you in the same tier during multi-turn planning or implementation work.
 - **Thinking Control**: Full control over reasoning/thinking levels per tier and profile. Changing pi's thinking level (e.g. via `shift+tab`) automatically applies as an all-tier override for the active router profile.
-- **Persistent State**: Pins, profiles, costs, and debug history are remembered across agent restarts and conversation branches.
+- **Persistent State**: Pins, thinking overrides, costs, and debug history are remembered across agent restarts and conversation branches while respecting Pi's active session model.
 
 ## Installation
 

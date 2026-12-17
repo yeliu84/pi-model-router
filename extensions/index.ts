@@ -72,6 +72,7 @@ const routerExtension = <
     modelCooldowns: new Map<string, ModelCooldownEntry>(),
     inFlightModelRef: undefined as string | undefined,
     inFlightModel: undefined as SystemPromptModel | undefined,
+    activeRunTurns: 0,
   };
   let lastPersistedSnapshot: string | undefined;
   let isInitialized = false;
@@ -337,6 +338,7 @@ const routerExtension = <
     state.widgetEnabled = false;
     state.debugHistory = [];
     state.accumulatedCost = 0;
+    state.activeRunTurns = 0;
     clearInFlightModel();
     resetCountedMessageCosts();
     state.lastNonRouterModel =
@@ -509,10 +511,18 @@ const routerExtension = <
 
   pi.on('session_compact', handleUsageEvent);
 
-  pi.on('agent_end', clearInFlightModel);
+  pi.on('agent_start', () => {
+    state.activeRunTurns = 0;
+  });
+
+  pi.on('agent_end', () => {
+    state.activeRunTurns = 0;
+    clearInFlightModel();
+  });
 
   pi.on('turn_start', (_event, ctx) => {
     ensureInitializedFromContext(ctx);
+    state.activeRunTurns++;
     state.inFlightModelRef =
       ctx.model && ctx.model.provider !== 'router'
         ? formatModelId(ctx.model)

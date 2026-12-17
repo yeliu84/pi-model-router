@@ -182,14 +182,6 @@ export const getRecentConversationText = (
   return recent.reverse().join('\n');
 };
 
-export const countToolResults = (context: Context): number => {
-  let count = 0;
-  for (const message of context.messages) {
-    if (message.role === 'toolResult') count++;
-  }
-  return count;
-};
-
 const hasToolResults = (context: Context): boolean => {
   for (let i = context.messages.length - 1; i >= 0; i--) {
     if (context.messages[i].role === 'toolResult') return true;
@@ -355,9 +347,16 @@ export const matchesCustomRule = (
   let winningRule: RoutingRule | undefined;
 
   for (const rule of rules) {
-    const matches = Array.isArray(rule.matches) ? rule.matches : [rule.matches];
-    const lowercaseMatches = matches.map((m) => m.toLowerCase());
-    if (containsAny(promptLower, lowercaseMatches)) {
+    const rawMatches = Array.isArray(rule.matches)
+      ? rule.matches
+      : [rule.matches];
+    const lowercaseMatches = rawMatches
+      .filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+      .map((m) => m.toLowerCase());
+    if (
+      lowercaseMatches.length > 0 &&
+      containsAny(promptLower, lowercaseMatches)
+    ) {
       if (!highestTier || TIER_RANK[rule.tier] > TIER_RANK[highestTier]) {
         highestTier = rule.tier;
         winningRule = rule;

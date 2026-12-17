@@ -72,6 +72,8 @@ import {
   MIN_RATE_LIMIT_COOLDOWN_MS,
   MAX_RATE_LIMIT_COOLDOWN_MS,
   DEFAULT_PROMPT_CACHE_TTL_MS,
+  MAX_CLOCK_SKEW_MS,
+  MIN_SILENT_CACHE_PREFIX_TOKENS,
   DEFAULT_ESTIMATED_OUTPUT_TOKENS,
   MIN_ESTIMATED_OUTPUT_TOKENS,
   MAX_ESTIMATED_OUTPUT_TOKENS,
@@ -308,11 +310,60 @@ export const isMidRunSteering = (messages: readonly Message[]): boolean => {
   return false;
 };
 
-const hasPrefixInvalidationAfterLastAssistant = (
+const getCacheRetentionEnv = (): string | undefined =>
+  process.env.PI_CACHE_RETENTION?.trim().toLowerCase();
+
+/**
+ * Whether `model` sends explicit prompt-cache write instructions (charging
+ * `cost.cacheWrite` on new blocks and reporting 0 `cacheRead`/`cacheWrite`
+ * when uncached), as opposed to automatic server-side prefix caching at `1x`
+ * `input` rate (such as OpenAI Responses / Codex / Azure under default `short`
+ * retention, even when the catalog lists a `cost.cacheWrite` rate for `long`).
+ */
+const usesExplicitCacheWrite = (model: Model<Api>): boolean => {
+  if (model.cost.cacheWrite <= 0) return false;
+  if (
+    model.api === 'anthropic-messages' ||
+    model.api === 'bedrock-converse-stream'
+  ) {
+    return true;
+  }
+  if (model.api === 'openai-completions') {
+    const rawCompat: unknown = model.compat;
+    const compat = isObjectRecord(rawCompat) ? rawCompat : undefined;
+    return (
+      compat?.cacheControlFormat === 'anthropic' ||
+      model.provider === 'anthropic' ||
+      (model.provider === 'openrouter' &&
+        (model.id.startsWith('anthropic/') ||
+          model.id.startsWith('~anthropic/')))
+    );
+  }
+  const isLongRetention = getCacheRetentionEnv() === 'long';
+  if (model.api === 'openai-responses') {
+    return isLongRetention;
+  }
+  if (model.api === 'pi-messages') {
+    return (
+      model.promptCache !== undefined ||
+      model.id.includes('claude') ||
+      isLongRetention
+    );
+  }
+  return false;
+};
+
+const inspectPostAssistantBranchState = (
   messages: readonly Message[],
   lastAssistantIdx: number,
+  lastAssistant: {
+    provider: string;
+    model: string;
+    responseModel?: string;
+  },
   branchEntries?: readonly CustomSessionEntry[],
-): boolean => {
+): { invalidated: boolean; latestWarmAt: number } => {
+  let latestWarmAt = 0;
   if (branchEntries && branchEntries.length > 0) {
     for (let i = branchEntries.length - 1; i >= 0; i--) {
       const entry = branchEntries[i];
@@ -321,7 +372,26 @@ const hasPrefixInvalidationAfterLastAssistant = (
         entry.type === 'branch_summary' ||
         entry.type === 'context_edit'
       ) {
-        return true;
+        return { invalidated: true, latestWarmAt: 0 };
+      }
+      if (
+        entry.type === 'usage' &&
+        entry.kind === 'cache_warm' &&
+        entry.provider === lastAssistant.provider &&
+        (entry.model === lastAssistant.model ||
+          (typeof lastAssistant.responseModel === 'string' &&
+            entry.model === lastAssistant.responseModel))
+      ) {
+        const parsed =
+          typeof entry.timestamp === 'number'
+            ? entry.timestamp
+            : typeof entry.timestamp === 'string'
+              ? Date.parse(entry.timestamp)
+              : Number.NaN;
+        if (Number.isFinite(parsed) && parsed > latestWarmAt) {
+          latestWarmAt = parsed;
+        }
+        continue;
       }
       if (
         entry.type === 'message' &&
@@ -336,10 +406,10 @@ const hasPrefixInvalidationAfterLastAssistant = (
   }
   for (let i = lastAssistantIdx + 1; i < messages.length; i++) {
     if (isSyntheticSummaryMessage(messages[i])) {
-      return true;
+      return { invalidated: true, latestWarmAt: 0 };
     }
   }
-  return false;
+  return { invalidated: false, latestWarmAt };
 };
 
 export const detectWarmCache = (
@@ -349,10 +419,7 @@ export const detectWarmCache = (
   registry: RouterModelRegistry,
   now = Date.now(),
 ): WarmCacheInfo | undefined => {
-  if (
-    !previousTargetRef ||
-    process.env.PI_CACHE_RETENTION?.trim().toLowerCase() === 'none'
-  ) {
+  if (!previousTargetRef || getCacheRetentionEnv() === 'none') {
     return undefined;
   }
   let lastAssistantIdx = -1;
@@ -373,13 +440,13 @@ export const detectWarmCache = (
 
   const assistantRef = `${lastAssistant.provider}/${lastAssistant.model}`;
   if (assistantRef !== previousTargetRef) return undefined;
-  if (
-    hasPrefixInvalidationAfterLastAssistant(
-      messages,
-      lastAssistantIdx,
-      branchEntries,
-    )
-  ) {
+  const branchState = inspectPostAssistantBranchState(
+    messages,
+    lastAssistantIdx,
+    lastAssistant,
+    branchEntries,
+  );
+  if (branchState.invalidated) {
     return undefined;
   }
 
@@ -393,15 +460,13 @@ export const detectWarmCache = (
   }
 
   const usage = lastAssistant.usage;
-  // Providers with explicit cache-write billing (e.g. Anthropic, Codex) report
-  // cached tokens via cacheRead/cacheWrite; if both are 0, nothing was cached.
-  // Providers with silent caching (cacheWrite === 0, e.g. OpenAI, Google) cache
-  // Turn 1's `input` server-side for Turn 2 reads.
   const cachedTokens = (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
-  const prefixTokens =
-    prevModel.cost.cacheWrite > 0
-      ? cachedTokens
-      : (usage?.input ?? 0) + (usage?.cacheRead ?? 0);
+  const inputTokens = usage?.input ?? 0;
+  const prefixTokens = usesExplicitCacheWrite(prevModel)
+    ? cachedTokens
+    : cachedTokens > 0 || inputTokens >= MIN_SILENT_CACHE_PREFIX_TOKENS
+      ? inputTokens + cachedTokens
+      : 0;
   if (!Number.isFinite(prefixTokens) || prefixTokens <= 0) {
     return undefined;
   }
@@ -421,8 +486,12 @@ export const detectWarmCache = (
   ) {
     return undefined;
   }
-  const ageMs = now - lastAssistant.timestamp;
-  if (!Number.isFinite(ageMs) || ageMs >= ttlMs) {
+  const lastTouchedAt = Math.max(
+    lastAssistant.timestamp,
+    branchState.latestWarmAt,
+  );
+  const ageMs = now - lastTouchedAt;
+  if (!Number.isFinite(ageMs) || ageMs < -MAX_CLOCK_SKEW_MS || ageMs >= ttlMs) {
     return undefined;
   }
 
@@ -431,7 +500,6 @@ export const detectWarmCache = (
     modelRef: assistantRef,
     prefixTokens,
     lastOutputTokens: Math.max(0, usage?.output ?? 0),
-    ageMs: Math.max(0, ageMs),
     ttlMs,
   };
 };
@@ -441,7 +509,12 @@ const hasModelPricing = (model: Model<Api>): boolean =>
 
 const estimateTokenCost = (
   model: Model<Api>,
-  tokens: Partial<Pick<Usage, 'input' | 'output' | 'cacheRead' | 'cacheWrite'>>,
+  tokens: Partial<
+    Pick<
+      Usage,
+      'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'cacheWrite1h'
+    >
+  >,
 ): number => {
   const usage: Usage = {
     input: 0,
@@ -453,6 +526,19 @@ const estimateTokenCost = (
     ...tokens,
   };
   return calculateCost(model, usage).total;
+};
+
+const buildFreshInputTokens = (
+  model: Model<Api>,
+  tokens: number,
+  isLongRetention: boolean,
+): Partial<Pick<Usage, 'input' | 'cacheWrite' | 'cacheWrite1h'>> => {
+  if (!usesExplicitCacheWrite(model)) {
+    return { input: tokens };
+  }
+  return isLongRetention && model.promptCache?.long !== undefined
+    ? { cacheWrite: tokens, cacheWrite1h: tokens }
+    : { cacheWrite: tokens };
 };
 
 export const evaluateWarmCacheSwitchCost = (
@@ -473,6 +559,7 @@ export const evaluateWarmCacheSwitchCost = (
   if (!hasModelPricing(warmCache.model) || !hasModelPricing(nextModel)) {
     return { shouldStay: false, stayCost: 0, switchCost: 0 };
   }
+  const isLongRetention = getCacheRetentionEnv() === 'long';
   // Both staying and switching must send the previous assistant reply plus the
   // new user prompt as uncached/newly written input tokens.
   const deltaInputTokens =
@@ -486,16 +573,16 @@ export const evaluateWarmCacheSwitchCost = (
   );
   const stayCost = estimateTokenCost(warmCache.model, {
     cacheRead: warmCache.prefixTokens,
-    ...(warmCache.model.cost.cacheWrite > 0
-      ? { cacheWrite: deltaInputTokens }
-      : { input: deltaInputTokens }),
+    ...buildFreshInputTokens(
+      warmCache.model,
+      deltaInputTokens,
+      isLongRetention,
+    ),
     output: estOutputTokens,
   });
   const totalInput = warmCache.prefixTokens + deltaInputTokens;
   const switchCost = estimateTokenCost(nextModel, {
-    ...(nextModel.cost.cacheWrite > 0
-      ? { cacheWrite: totalInput }
-      : { input: totalInput }),
+    ...buildFreshInputTokens(nextModel, totalInput, isLongRetention),
     output: estOutputTokens,
   });
   return {
@@ -811,6 +898,7 @@ export interface RouterProviderState<TContext = ExtensionContext> {
   modelCooldowns?: Map<string, ModelCooldownEntry>;
   inFlightModelRef?: string;
   inFlightModel?: SystemPromptModel;
+  activeRunTurns?: number;
 }
 
 export interface RouterProviderActions<TContext = ExtensionContext> {
@@ -1010,11 +1098,13 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
         pinnedTier ?? previousDecision?.tier ?? 'medium',
       );
       const tierConfig = profile[directTier]!;
+      const directTierModels = getTierModels(profile, directTier);
       const candidates = deprioritizeCooledDownModels(
         getTierModels(
           profile,
           directTier,
-          previousDecision?.tier === directTier
+          previousDecision?.tier === directTier &&
+            directTierModels.includes(previousDecision.targetLabel)
             ? previousDecision.targetLabel
             : undefined,
         ),
@@ -1094,6 +1184,7 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       !isContinuation &&
       request.reason !== 'retry' &&
       previousDecision !== undefined &&
+      (state.activeRunTurns === undefined || state.activeRunTurns > 1) &&
       isMidRunSteering(request.messages) &&
       !matchesCustomRule(turnPromptLower, state.currentConfig.rules) &&
       !hasExplicitTierHint(turnPromptLower);
@@ -1102,9 +1193,8 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       isStickyTurn &&
       pinnedTier !== undefined &&
       pinnedTier !== previousDecision?.tier;
-    const cacheAwareEnabled = state.currentConfig.cacheAwareSwitching !== false;
     const warmCache =
-      cacheAwareEnabled && !isStickyTurn && request.reason !== 'retry'
+      !isStickyTurn && request.reason !== 'retry'
         ? detectWarmCache(
             request.messages,
             branchEntries,
@@ -1229,6 +1319,9 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       !isBudgetExceededNow() &&
       !hasExplicitLowHint(turnPromptLower) &&
       TIER_RANK[d.tier] < TIER_RANK[previousDecision.tier] &&
+      getTierModels(profile, previousDecision.tier).includes(
+        warmCache.modelRef,
+      ) &&
       getActiveCooldownRemainingMs(
         state.modelCooldowns,
         warmCache.modelRef,
@@ -1240,19 +1333,32 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
 
     const preferredModelFor = (d: RoutingDecision): string => {
       if (!previousDecision) return d.targetLabel;
+      const tierModels = getTierModels(profile, d.tier);
       if (previousDecision.tier === d.tier) {
-        return previousDecision.targetLabel;
+        return isStickyTurn || tierModels.includes(previousDecision.targetLabel)
+          ? previousDecision.targetLabel
+          : d.targetLabel;
       }
       // Cross-tier fallback affinity: on an eligible warm-cache downgrade where
       // the previous physical model is also listed in the newly routed tier,
-      // prefer it unless switching to the tier's primary is cheaper.
+      // prefer it unless switching to an available primary is cheaper.
       if (
         warmCache &&
         isWarmDowngradeEligible(d) &&
-        getTierModels(profile, d.tier).includes(warmCache.modelRef)
+        tierModels.includes(warmCache.modelRef)
       ) {
         const primary = resolveCandidate(d.targetLabel);
-        if (!primary.ok) return warmCache.modelRef;
+        if (
+          !primary.ok ||
+          getActiveCooldownRemainingMs(
+            state.modelCooldowns,
+            d.targetLabel,
+            now,
+          ) > 0 ||
+          (imageAttached && !primary.model.input?.includes('image'))
+        ) {
+          return warmCache.modelRef;
+        }
         if (
           primary.model.provider === warmCache.model.provider &&
           primary.model.id === warmCache.model.id
@@ -1345,8 +1451,11 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
             warmCache.prefixTokens >= 1000
               ? `${Math.round(warmCache.prefixTokens / 1000)}k`
               : `${warmCache.prefixTokens}`;
+          const basePreviousThinking =
+            profile[previousDecision.tier]?.thinking ?? previousDecision.tier;
           decision = {
             ...previousDecision,
+            thinking: basePreviousThinking,
             isClassifier: undefined,
             isRuleMatched: undefined,
             isBudgetForced: undefined,
@@ -1548,7 +1657,7 @@ const getRegisteredProfileIds = (lastRegisteredModels: string): string[] =>
   lastRegisteredModels
     ? lastRegisteredModels
         .split(',')
-        .map((entry) => entry.split(':')[0])
+        .map((entry) => decodeURIComponent(entry.split(':')[0]))
         .filter(Boolean)
     : [];
 
@@ -1620,7 +1729,7 @@ export const registerRouterProvider = <TContext = ExtensionContext>(
   const modelsKey = modelDefinitions
     .map(
       (m) =>
-        `${m.id}:${m.contextWindow}:${m.maxTokens}:${m.thinkingLevels.join('|')}:${m.input.join('|')}`,
+        `${encodeURIComponent(m.id)}:${m.contextWindow}:${m.maxTokens}:${m.thinkingLevels.join('|')}:${m.input.join('|')}`,
     )
     .join(',');
   if (state.lastRegisteredModels === modelsKey) return;

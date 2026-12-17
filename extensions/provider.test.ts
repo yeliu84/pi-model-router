@@ -2347,6 +2347,73 @@ describe('provider.ts (virtual models)', () => {
         ),
       ).toBeDefined();
 
+      // Pi CacheWarmer `cache_warm` UsageEntry extends prompt-cache freshness (including responseModel alias)
+      const servedClaude: AssistantMessage = {
+        ...expiredClaude,
+        responseModel: 'claude-fable-5.1',
+      };
+      expect(
+        detectWarmCache(
+          [createUserMsg('hi'), servedClaude, createUserMsg('next')],
+          [
+            { type: 'message', message: servedClaude },
+            {
+              type: 'usage',
+              kind: 'cache_warm',
+              provider: 'anthropic',
+              model: 'claude-fable-5.1',
+              timestamp: new Date(now - 60_000).toISOString(),
+            },
+          ],
+          'anthropic/claude-fable-5-1',
+          registry,
+          now,
+        )?.prefixTokens,
+      ).toBe(100_000);
+
+      // OpenAI GPT-6 (openai-responses with catalog cacheWrite > 0) uses silent caching under default short retention
+      const gpt6Astra = createPricedModel(
+        'openai',
+        'gpt-6.3-astra',
+        { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 },
+        { api: 'openai-responses' },
+      );
+      const gpt6Registry: RouterModelRegistry = {
+        find: (p, id) =>
+          p === 'openai' && id === 'gpt-6.3-astra' ? gpt6Astra : undefined,
+      };
+      const turn1Astra = createRichAssistantMsg(
+        'openai',
+        'gpt-6.3-astra',
+        { input: 50_000, cacheRead: 0, cacheWrite: 0, output: 800 },
+        now - 30_000,
+      );
+      expect(
+        detectWarmCache(
+          [createUserMsg('plan'), turn1Astra, createUserMsg('next')],
+          undefined,
+          'openai/gpt-6.3-astra',
+          gpt6Registry,
+          now,
+        )?.prefixTokens,
+      ).toBe(50_000);
+      // Sub-1024-token prompt is not treated as cached on silent-caching models
+      const tinyAstra = createRichAssistantMsg(
+        'openai',
+        'gpt-6.3-astra',
+        { input: 200, cacheRead: 0, cacheWrite: 0 },
+        now - 10_000,
+      );
+      expect(
+        detectWarmCache(
+          [createUserMsg('hi'), tinyAstra, createUserMsg('next')],
+          undefined,
+          'openai/gpt-6.3-astra',
+          gpt6Registry,
+          now,
+        ),
+      ).toBeUndefined();
+
       // PI_CACHE_RETENTION=none disables warm cache detection
       const prevEnv = process.env.PI_CACHE_RETENTION;
       try {
@@ -2399,7 +2466,6 @@ describe('provider.ts (virtual models)', () => {
           modelRef: 'anthropic/claude-fable-5-1',
           prefixTokens: 100_000,
           lastOutputTokens: 1_000,
-          ageMs: 30_000,
           ttlMs: 300_000,
         },
         claudeHaiku,
@@ -2415,7 +2481,6 @@ describe('provider.ts (virtual models)', () => {
           modelRef: 'openai/gpt-4o',
           prefixTokens: 100_000,
           lastOutputTokens: 1_000,
-          ageMs: 30_000,
           ttlMs: 300_000,
         },
         gpt4oMini,
@@ -2435,7 +2500,6 @@ describe('provider.ts (virtual models)', () => {
         modelRegistry: mockState.currentModelRegistry,
       };
       mockState.currentConfig = normalizeConfig({
-        cacheAwareSwitching: true,
         profiles: {
           balanced: {
             high: { model: 'anthropic/claude-fable-5-1', thinking: 'high' },
@@ -2496,23 +2560,7 @@ describe('provider.ts (virtual models)', () => {
       );
       expect(explicitLowRoute.model.id).toBe('claude-haiku-4-5');
 
-      // cacheAwareSwitching: false bypasses cache-cost guard
-      mockState.currentConfig.cacheAwareSwitching = false;
-      mockState.lastDecision = opusPrevDecision;
-      const disabledGuardRoute = await vm.route(
-        buildRequest({
-          messages: [
-            createUserMsg('design the cache strategy'),
-            warmAssistant,
-            createUserMsg('summarize what we decided'),
-          ],
-        }),
-        mockState.lastExtensionContext!,
-      );
-      expect(disabledGuardRoute.model.id).toBe('claude-haiku-4-5');
-
-      // Cold cache (expired >5m) switches freely even with cacheAwareSwitching: true
-      mockState.currentConfig.cacheAwareSwitching = true;
+      // Cold cache (expired >5m) switches freely
       mockState.lastDecision = opusPrevDecision;
       const coldAssistant = createRichAssistantMsg(
         'anthropic',
@@ -2605,7 +2653,6 @@ describe('provider.ts (virtual models)', () => {
         modelRegistry: mockState.currentModelRegistry,
       };
       mockState.currentConfig = normalizeConfig({
-        cacheAwareSwitching: true,
         profiles: {
           balanced: {
             high: {
@@ -2711,6 +2758,55 @@ describe('provider.ts (virtual models)', () => {
       expect(upgradeRoute.model.id).toBe('claude-fable-5-1');
       expect(mockState.lastDecision?.tier).toBe('high');
       expect(mockState.lastDecision?.isFallback).toBeUndefined();
+
+      // 4. Reloaded config removing the previously routed physical model must not stay stuck on it,
+      //    and Turn 1 of a fresh agent run (activeRunTurns === 1) after a toolResult must run full routing
+      mockState.currentConfig = normalizeConfig({
+        profiles: {
+          balanced: {
+            high: {
+              model: 'anthropic/claude-sonnet-5-5',
+              thinking: 'medium',
+            },
+            medium: {
+              model: 'anthropic/claude-sonnet-5-5',
+              thinking: 'medium',
+            },
+          },
+        },
+      }).config;
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'anthropic',
+        targetModelId: 'claude-fable-5-1',
+        targetLabel: 'anthropic/claude-fable-5-1',
+        reasoning: 'Old config model',
+        thinking: 'high',
+        timestamp: Date.now() - 10_000,
+      };
+      mockState.activeRunTurns = 1;
+      const postReloadRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('run script'),
+            {
+              role: 'toolResult',
+              toolCallId: 'c1',
+              toolName: 'codemode',
+              content: [{ type: 'text', text: 'exited' }],
+              isError: false,
+              timestamp: Date.now() - 5_000,
+            },
+            createUserMsg('design the new architecture'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(postReloadRoute.model.id).toBe('claude-sonnet-5-5');
+      expect(mockState.lastDecision?.thinking).toBe('medium');
+      mockState.activeRunTurns = undefined;
     });
   });
 });

@@ -1,13 +1,5 @@
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
-import type {
-  Api,
-  ClassifierApi,
-  ClassifierContext,
-  ClassifierModel,
-  ClassifierResult,
-  Message,
-  Model,
-} from '@earendil-works/pi-ai';
+import type { Api, Message, Model } from '@earendil-works/pi-ai';
 import type {
   ContextEventResult,
   ContextWithSystemEvent,
@@ -15,7 +7,6 @@ import type {
   ExtensionContext,
   ExtensionUIDialogOptions,
   ModelRoute,
-  ModelRouteReason,
   ModelRouteRequest,
   SystemPromptModel,
   UsageRecord,
@@ -23,14 +14,9 @@ import type {
 } from '@earendil-works/pi-coding-agent';
 
 export type {
-  ClassifierApi,
-  ClassifierContext,
-  ClassifierModel,
-  ClassifierResult,
   ContextEventResult,
   ContextWithSystemEvent,
   ModelRoute,
-  ModelRouteReason,
   ModelRouteRequest,
   SystemPromptModel,
   UsageRecord,
@@ -91,7 +77,6 @@ export interface WarmCacheInfo {
   modelRef: string;
   prefixTokens: number;
   lastOutputTokens: number;
-  ageMs: number;
   ttlMs: number;
 }
 
@@ -211,6 +196,7 @@ export interface RouterExtensionAPI<
       | 'session_shutdown'
       | 'session_tree'
       | 'session_compact'
+      | 'agent_start'
       | 'turn_start'
       | 'turn_end'
       | 'agent_end',
@@ -284,7 +270,6 @@ export interface RouterProfile {
 export interface RouterConfig {
   debug?: boolean;
   autoPinFirstTurnDecision?: boolean;
-  cacheAwareSwitching?: boolean;
   classifierModel?: ClassifierConfig;
   phaseBias?: number;
   maxSessionBudget?: number;
@@ -344,4 +329,8 @@ export interface CustomSessionEntry {
   data?: unknown;
   message?: unknown;
   usage?: unknown;
+  kind?: string;
+  provider?: string;
+  model?: string;
+  timestamp?: string | number;
 }

@@ -3,7 +3,6 @@ import {
   extractTextFromContent,
   getLastUserText,
   getRecentConversationText,
-  countToolResults,
   countWords,
   hasImageAttachment,
   extractLastUserImages,
@@ -221,17 +220,7 @@ describe('routing.ts', () => {
       expect(recent).not.toContain('plan:');
     });
 
-    it('should count tool results, count words, check keywords, detect images, and map phases/tiers', () => {
-      expect(
-        countToolResults({
-          messages: [
-            createUserMsg('hey'),
-            createToolResultMsg('1', 't', 'result 1'),
-            createUserMsg('ok'),
-            createToolResultMsg('2', 't', 'result 2'),
-          ],
-        }),
-      ).toBe(2);
+    it('should count words, check keywords, detect images, and map phases/tiers', () => {
       expect(countWords('   one two   three\nfour ')).toBe(4);
       expect(countWords('')).toBe(0);
       expect(containsAny('hello world', ['earth', 'world'])).toBe(true);

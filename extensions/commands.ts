@@ -68,7 +68,10 @@ export const registerCommands = <
   actions: {
     persistState: () => void;
     updateStatus: (ctx: TCtx) => void;
-    reloadConfig: (ctx?: TCtx, options?: { preserveDebug?: boolean }) => void;
+    reloadConfig: (
+      ctx?: TCtx,
+      options?: { preserveDebug?: boolean; updateUI?: boolean },
+    ) => void;
     ensureValidActiveRouterProfile: (ctx: TCtx) => Promise<void> | void;
     switchToRouterProfile: (
       profileName: string,
@@ -174,7 +177,6 @@ export const registerCommands = <
       `Selected profile: ${state.selectedProfile ?? 'none'}`,
       `Selected profile pin: ${state.selectedProfile ? (state.pinnedTierByProfile[state.selectedProfile] ?? 'auto') : 'none'}`,
       `Auto-pin first turn: ${state.currentConfig.autoPinFirstTurnDecision ? 'on' : 'off'}`,
-      `Cache-aware switching: ${state.currentConfig.cacheAwareSwitching !== false ? 'on' : 'off'}`,
       `Pins by profile: ${formatPinSummary(state.pinnedTierByProfile)}`,
       `Thinking overrides: ${formatThinkingSummary(state.thinkingByProfile)}`,
       `Widget: ${state.widgetEnabled ? 'on' : 'off'}`,
@@ -559,7 +561,7 @@ export const registerCommands = <
       return;
     }
     actions.syncTrailingUsage?.(ctx, { persist: false });
-    actions.reloadConfig(ctx, { preserveDebug: true });
+    actions.reloadConfig(ctx, { preserveDebug: true, updateUI: false });
     await actions.ensureValidActiveRouterProfile(ctx);
     actions.persistState();
     actions.updateStatus(ctx);

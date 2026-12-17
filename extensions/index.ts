@@ -309,11 +309,11 @@ const routerExtension = <
     state.currentCwd = ctx.cwd;
     actions.reloadConfig(ctx);
 
-    state.routerEnabled = ctx.model?.provider === 'router';
-    state.selectedProfile =
-      ctx.model?.provider === 'router'
-        ? resolveProfileName(state.currentConfig, ctx.model.id)
-        : resolveProfileName(state.currentConfig, state.selectedProfile);
+    const activeModelIsRouter = ctx.model?.provider === 'router';
+    state.routerEnabled = activeModelIsRouter;
+    state.selectedProfile = activeModelIsRouter
+      ? resolveProfileName(state.currentConfig, ctx.model?.id)
+      : undefined;
     // Clear in-place to keep references intact
     for (const key of Object.keys(state.pinnedTierByProfile)) {
       delete state.pinnedTierByProfile[key];
@@ -345,13 +345,18 @@ const routerExtension = <
       lastRouterStateIndex >= 0
         ? entries[lastRouterStateIndex].data
         : undefined;
+    const savedEnabled = isRouterPersistedState(savedState)
+      ? savedState.enabled
+      : false;
 
     if (isRouterPersistedState(savedState)) {
-      state.selectedProfile = resolveProfileName(
+      const savedProfile = resolveProfileName(
         state.currentConfig,
         savedState.selectedProfile,
       );
-      state.routerEnabled = savedState.enabled;
+      if (!activeModelIsRouter) {
+        state.selectedProfile = savedProfile;
+      }
       if (savedState.pinByProfile) {
         Object.assign(state.pinnedTierByProfile, savedState.pinByProfile);
       }
@@ -361,30 +366,34 @@ const routerExtension = <
           cloneThinkingByProfile(savedState.thinkingByProfile),
         );
       }
-      if (savedState.pinTier && state.selectedProfile) {
-        state.pinnedTierByProfile[state.selectedProfile] = savedState.pinTier;
+      if (savedState.pinTier && savedProfile) {
+        state.pinnedTierByProfile[savedProfile] = savedState.pinTier;
       }
       state.debugEnabled = savedState.debugEnabled ?? state.debugEnabled;
       state.widgetEnabled = savedState.widgetEnabled ?? state.widgetEnabled;
       state.debugHistory = savedState.debugHistory
         ? [...savedState.debugHistory].slice(-MAX_DEBUG_HISTORY)
         : [];
-      state.lastNonRouterModel =
-        savedState.lastNonRouterModel ?? state.lastNonRouterModel;
+      if (activeModelIsRouter || !ctx.model) {
+        state.lastNonRouterModel =
+          savedState.lastNonRouterModel ?? state.lastNonRouterModel;
+      }
       state.accumulatedCost = savedState.accumulatedCost ?? 0;
       state.lastDecision = savedState.lastDecision;
     }
 
-    const summaryGeneratedByRouter = ctx.model?.provider === 'router';
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       if (freshSummaryEntry !== undefined && entry === freshSummaryEntry) {
         const cost = extractUncountedMessageCost(entry);
-        if (summaryGeneratedByRouter) {
+        if (activeModelIsRouter) {
           state.accumulatedCost += cost;
         }
       } else if (lastRouterStateIndex >= 0 && i > lastRouterStateIndex) {
-        recordUsageCost(entry);
+        const cost = extractUncountedMessageCost(entry);
+        if (savedEnabled) {
+          state.accumulatedCost += cost;
+        }
       } else {
         markMessageCostCounted(entry);
       }
@@ -393,40 +402,19 @@ const routerExtension = <
     await actions.ensureValidActiveRouterProfile(ctx);
 
     if (state.routerEnabled && state.selectedProfile) {
-      const routerModel = ctx.modelRegistry.find(
-        'router',
-        state.selectedProfile,
+      // Sync pi's thinking level display with the active profile's last decision / override
+      const matchingDecision =
+        state.lastDecision?.profile === state.selectedProfile
+          ? state.lastDecision
+          : undefined;
+      syncPiThinkingLevel(
+        matchingDecision
+          ? (getThinkingOverride(
+              state.selectedProfile,
+              matchingDecision.tier,
+            ) ?? matchingDecision.thinking)
+          : undefined,
       );
-      if (routerModel) {
-        const success = await setModelInternally(routerModel, ctx);
-        if (!success) {
-          ctx.ui.notify(
-            `Failed to restore router/${state.selectedProfile} after relaunch.`,
-            'warning',
-          );
-          state.routerEnabled = false;
-        } else {
-          // Sync pi's thinking level display with the active profile's last decision / override
-          const matchingDecision =
-            state.lastDecision?.profile === state.selectedProfile
-              ? state.lastDecision
-              : undefined;
-          syncPiThinkingLevel(
-            matchingDecision
-              ? (getThinkingOverride(
-                  state.selectedProfile,
-                  matchingDecision.tier,
-                ) ?? matchingDecision.thinking)
-              : undefined,
-          );
-        }
-      } else {
-        ctx.ui.notify(
-          `Unable to restore router/${state.selectedProfile}; model is unavailable.`,
-          'warning',
-        );
-        state.routerEnabled = false;
-      }
     }
 
     persistState();

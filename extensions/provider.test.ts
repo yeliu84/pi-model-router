@@ -8,6 +8,9 @@ import {
   getActiveCooldownRemainingMs,
   renderSystemPromptModelSection,
   rewriteRoutedModelSection,
+  isMidRunSteering,
+  detectWarmCache,
+  evaluateWarmCacheSwitchCost,
   type RouterProviderState,
   type RouterProviderActions,
 } from './provider';
@@ -2058,6 +2061,656 @@ describe('provider.ts (virtual models)', () => {
       expect((rewritten[2] as SystemMessage).sections!.model).toBe(
         '<model>\nYou are powered by the model Gemini 4 Neon (id: gemini-4-neon, provider: google-ai-ultra).\n</model>',
       );
+    });
+  });
+
+  describe('cache-aware routing improvements', () => {
+    const createPricedModel = (
+      provider: string,
+      id: string,
+      cost: Model<Api>['cost'],
+      extra: Partial<Model<Api>> = {},
+    ): Model<Api> =>
+      createTestModel({
+        provider,
+        id,
+        cost,
+        reasoning: true,
+        contextWindow: 200_000,
+        maxTokens: 16_384,
+        ...extra,
+      });
+
+    const createRichAssistantMsg = (
+      provider: string,
+      model: string,
+      usage: Partial<Usage>,
+      timestamp = Date.now() - 30_000,
+    ): AssistantMessage => ({
+      role: 'assistant',
+      content: [{ type: 'text', text: 'Done.' }],
+      api: 'openai-completions',
+      provider,
+      model,
+      usage: {
+        input: 0,
+        output: 800,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        ...usage,
+      },
+      stopReason: 'stop',
+      timestamp,
+    });
+
+    it('should detect mid-run steering via trailing toolResult -> user messages without trapping post-reply follow-ups', async () => {
+      const toolResult = {
+        role: 'toolResult' as const,
+        toolCallId: 'c1',
+        toolName: 'read',
+        content: [{ type: 'text' as const, text: 'file contents' }],
+        isError: false,
+        timestamp: Date.now(),
+      };
+      const assistantReply = createAssistantMsg('All done');
+      const systemPatch: SystemMessage = {
+        role: 'system',
+        content: '',
+        timestamp: Date.now(),
+      };
+
+      expect(
+        isMidRunSteering([
+          createUserMsg('plan'),
+          toolResult,
+          createUserMsg('also check line 42'),
+        ]),
+      ).toBe(true);
+      expect(
+        isMidRunSteering([
+          createUserMsg('plan'),
+          toolResult,
+          systemPatch,
+          createUserMsg('steer 1'),
+          createUserMsg('steer 2'),
+        ]),
+      ).toBe(true);
+      expect(
+        isMidRunSteering([
+          createUserMsg('plan'),
+          toolResult,
+          assistantReply,
+          createUserMsg('now do something else'),
+        ]),
+      ).toBe(false);
+      expect(isMidRunSteering([createUserMsg('fresh turn')])).toBe(false);
+
+      // End-to-end: mid-run steering preserves warm high tier and skips classifier
+      mockState.currentConfig.classifierModel = { model: 'auto' };
+      const classifyFn = vi.fn().mockResolvedValue(createClassifyResult('low'));
+      mockState.currentModelRegistry!.getAvailableOfType = vi
+        .fn()
+        .mockResolvedValue([createNativeClassifier()]);
+      mockState.currentModelRegistry!.classify = classifyFn;
+      mockState.lastDecision = createDecision();
+
+      const vm = registerBalancedVm();
+      const steerRoute = await vm.route(
+        buildRequest({
+          reason: 'user',
+          messages: [
+            createUserMsg('design the architecture'),
+            toolResult,
+            createUserMsg('wait, also check line 42'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(steerRoute.model.id).toBe('gpt-4o');
+      expect(classifyFn).not.toHaveBeenCalled();
+      expect(mockState.lastDecision?.reasoning).toContain(
+        'Preserved openai/gpt-4o for mid-run steering',
+      );
+
+      // Explicit low hint or custom rule overrides steering stickiness
+      mockState.currentConfig.rules = [
+        { matches: 'changelog', tier: 'low', reason: 'Changelog rule' },
+      ];
+      mockState.currentConfig.profiles.balanced.low = {
+        model: 'openai/gpt-4o-nano',
+        thinking: 'off',
+      };
+      const ruleSteerRoute = await vm.route(
+        buildRequest({
+          reason: 'user',
+          messages: [
+            createUserMsg('design the architecture'),
+            toolResult,
+            createUserMsg('write the changelog entry'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(ruleSteerRoute.model.id).toBe('gpt-4o-nano');
+      expect(mockState.lastDecision?.isRuleMatched).toBe(true);
+
+      // Post-reply follow-up (after assistant reply) routes normally via classifier
+      mockState.lastDecision = createDecision();
+      const followUpRoute = await vm.route(
+        buildRequest({
+          reason: 'user',
+          messages: [
+            createUserMsg('design the architecture'),
+            toolResult,
+            assistantReply,
+            createUserMsg('summarize the result'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(classifyFn).toHaveBeenCalledTimes(1);
+      expect(followUpRoute.model.id).toBe('gpt-4o-nano');
+    });
+
+    it('should detect warm caches accurately across explicit TTLs, 5m fallback, expiry, PI_CACHE_RETENTION=none, and post-compaction', () => {
+      const now = 1_700_000_000_000;
+      const claudeOpus = createPricedModel(
+        'anthropic',
+        'claude-fable-5-1',
+        { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
+        { promptCache: { short: 300, long: 3600 } },
+      );
+      const gpt4o = createPricedModel('openai', 'gpt-4o', {
+        input: 2.5,
+        output: 10,
+        cacheRead: 1.25,
+        cacheWrite: 0,
+      });
+      const registry: RouterModelRegistry = {
+        find: (p, id) =>
+          p === 'anthropic' && id === 'claude-fable-5-1'
+            ? claudeOpus
+            : p === 'openai' && id === 'gpt-4o'
+              ? gpt4o
+              : undefined,
+      };
+
+      const recentClaude = createRichAssistantMsg(
+        'anthropic',
+        'claude-fable-5-1',
+        { cacheRead: 100_000, output: 1_000 },
+        now - 60_000,
+      );
+      const warmClaude = detectWarmCache(
+        [createUserMsg('hi'), recentClaude, createUserMsg('next')],
+        undefined,
+        'anthropic/claude-fable-5-1',
+        registry,
+        now,
+      );
+      expect(warmClaude?.prefixTokens).toBe(100_000);
+      expect(warmClaude?.ttlMs).toBe(300_000);
+
+      // 5m fallback for models without explicit promptCache metadata (e.g. OpenAI)
+      const recentOpenai = createRichAssistantMsg(
+        'openai',
+        'gpt-4o',
+        { input: 80_000, output: 600 },
+        now - 120_000,
+      );
+      const warmOpenai = detectWarmCache(
+        [createUserMsg('hi'), recentOpenai, createUserMsg('next')],
+        undefined,
+        'openai/gpt-4o',
+        registry,
+        now,
+      );
+      expect(warmOpenai?.prefixTokens).toBe(80_000);
+      expect(warmOpenai?.ttlMs).toBe(300_000);
+
+      // Expired cache returns undefined
+      const expiredClaude = createRichAssistantMsg(
+        'anthropic',
+        'claude-fable-5-1',
+        { cacheRead: 100_000 },
+        now - 301_000,
+      );
+      expect(
+        detectWarmCache(
+          [createUserMsg('hi'), expiredClaude, createUserMsg('next')],
+          undefined,
+          'anthropic/claude-fable-5-1',
+          registry,
+          now,
+        ),
+      ).toBeUndefined();
+
+      // Compaction or context_edit entry after last assistant message marks cache as cold
+      const postCompactionBranch: CustomSessionEntry[] = [
+        { type: 'message', message: recentClaude },
+        { type: 'compaction' },
+      ];
+      expect(
+        detectWarmCache(
+          [createUserMsg('hi'), recentClaude, createUserMsg('next')],
+          postCompactionBranch,
+          'anthropic/claude-fable-5-1',
+          registry,
+          now,
+        ),
+      ).toBeUndefined();
+
+      expect(
+        detectWarmCache(
+          [createUserMsg('hi'), recentClaude, createUserMsg('next')],
+          [
+            { type: 'message', message: recentClaude },
+            { type: 'context_edit', targetId: 'msg-1', replacement: null },
+          ],
+          'anthropic/claude-fable-5-1',
+          registry,
+          now,
+        ),
+      ).toBeUndefined();
+
+      // Write-billed provider reporting 0 cacheRead and 0 cacheWrite (below cache threshold) is NOT warm
+      const uncachedClaude = createRichAssistantMsg(
+        'anthropic',
+        'claude-fable-5-1',
+        { input: 900, cacheRead: 0, cacheWrite: 0 },
+        now - 30_000,
+      );
+      expect(
+        detectWarmCache(
+          [createUserMsg('hi'), uncachedClaude, createUserMsg('next')],
+          undefined,
+          'anthropic/claude-fable-5-1',
+          registry,
+          now,
+        ),
+      ).toBeUndefined();
+
+      // Assistant message AFTER compaction restores warm cache detection
+      const freshPostCompactionBranch: CustomSessionEntry[] = [
+        { type: 'compaction' },
+        { type: 'message', message: recentClaude },
+      ];
+      expect(
+        detectWarmCache(
+          [createUserMsg('hi'), recentClaude, createUserMsg('next')],
+          freshPostCompactionBranch,
+          'anthropic/claude-fable-5-1',
+          registry,
+          now,
+        ),
+      ).toBeDefined();
+
+      // PI_CACHE_RETENTION=none disables warm cache detection
+      const prevEnv = process.env.PI_CACHE_RETENTION;
+      try {
+        process.env.PI_CACHE_RETENTION = 'none';
+        expect(
+          detectWarmCache(
+            [createUserMsg('hi'), recentClaude, createUserMsg('next')],
+            undefined,
+            'anthropic/claude-fable-5-1',
+            registry,
+            now,
+          ),
+        ).toBeUndefined();
+      } finally {
+        if (prevEnv === undefined) delete process.env.PI_CACHE_RETENTION;
+        else process.env.PI_CACHE_RETENTION = prevEnv;
+      }
+    });
+
+    it('should block money-losing warm-cache downgrades while allowing cost-effective switches, upgrades, explicit hints, and cold switches', async () => {
+      const claudeOpus = createPricedModel(
+        'anthropic',
+        'claude-fable-5-1',
+        { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
+        { promptCache: { short: 300, long: 3600 } },
+      );
+      const claudeHaiku = createPricedModel(
+        'anthropic',
+        'claude-haiku-4-5',
+        { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 },
+        { promptCache: { short: 300, long: 3600 } },
+      );
+      const gpt4o = createPricedModel('openai', 'gpt-4o', {
+        input: 2.5,
+        output: 10,
+        cacheRead: 1.25,
+        cacheWrite: 0,
+      });
+      const gpt4oMini = createPricedModel('openai', 'gpt-4o-mini', {
+        input: 0.15,
+        output: 0.6,
+        cacheRead: 0.075,
+        cacheWrite: 0,
+      });
+
+      // Unit check: 100k warm Opus ($0.075 stay) vs Haiku cold rebuild ($0.130 switch) -> stay
+      const opusEval = evaluateWarmCacheSwitchCost(
+        {
+          model: claudeOpus,
+          modelRef: 'anthropic/claude-fable-5-1',
+          prefixTokens: 100_000,
+          lastOutputTokens: 1_000,
+          ageMs: 30_000,
+          ttlMs: 300_000,
+        },
+        claudeHaiku,
+        200,
+      );
+      expect(opusEval.shouldStay).toBe(true);
+      expect(opusEval.stayCost).toBeLessThan(opusEval.switchCost);
+
+      // Unit check: 100k warm gpt-4o ($1.25/M cacheRead) vs gpt-4o-mini ($0.15/M input) -> switch IS cheaper
+      const openaiEval = evaluateWarmCacheSwitchCost(
+        {
+          model: gpt4o,
+          modelRef: 'openai/gpt-4o',
+          prefixTokens: 100_000,
+          lastOutputTokens: 1_000,
+          ageMs: 30_000,
+          ttlMs: 300_000,
+        },
+        gpt4oMini,
+        200,
+      );
+      expect(openaiEval.shouldStay).toBe(false);
+
+      // End-to-end route(): 100k warm Opus stays on Opus when heuristics propose low (summarize)
+      const catalog: Record<string, Model<Api>> = {
+        'anthropic/claude-fable-5-1': claudeOpus,
+        'anthropic/claude-haiku-4-5': claudeHaiku,
+      };
+      mockState.currentModelRegistry = {
+        find: (p, id) => catalog[`${p}/${id}`],
+      };
+      mockState.lastExtensionContext = {
+        modelRegistry: mockState.currentModelRegistry,
+      };
+      mockState.currentConfig = normalizeConfig({
+        cacheAwareSwitching: true,
+        profiles: {
+          balanced: {
+            high: { model: 'anthropic/claude-fable-5-1', thinking: 'high' },
+            medium: { model: 'anthropic/claude-haiku-4-5', thinking: 'medium' },
+            low: { model: 'anthropic/claude-haiku-4-5', thinking: 'low' },
+          },
+        },
+      }).config;
+      const opusPrevDecision: RoutingDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'anthropic',
+        targetModelId: 'claude-fable-5-1',
+        targetLabel: 'anthropic/claude-fable-5-1',
+        reasoning: 'Initial planning',
+        thinking: 'high',
+        isRuleMatched: true,
+        timestamp: Date.now() - 30_000,
+      };
+      const warmAssistant = createRichAssistantMsg(
+        'anthropic',
+        'claude-fable-5-1',
+        { cacheRead: 100_000, output: 800 },
+        Date.now() - 30_000,
+      );
+
+      const vm = registerBalancedVm();
+      mockState.lastDecision = opusPrevDecision;
+      const keptRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the cache strategy'),
+            warmAssistant,
+            createUserMsg('summarize what we decided'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(keptRoute.model.id).toBe('claude-fable-5-1');
+      expect(mockState.lastDecision?.tier).toBe('high');
+      expect(mockState.lastDecision?.isRuleMatched).toBeUndefined();
+      expect(mockState.lastDecision?.reasoning).toContain(
+        'Kept warm anthropic/claude-fable-5-1 (100k cached;',
+      );
+
+      // Explicit low hint ("fast summary") bypasses cache-cost guard
+      mockState.lastDecision = opusPrevDecision;
+      const explicitLowRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the cache strategy'),
+            warmAssistant,
+            createUserMsg('fast summary'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(explicitLowRoute.model.id).toBe('claude-haiku-4-5');
+
+      // cacheAwareSwitching: false bypasses cache-cost guard
+      mockState.currentConfig.cacheAwareSwitching = false;
+      mockState.lastDecision = opusPrevDecision;
+      const disabledGuardRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the cache strategy'),
+            warmAssistant,
+            createUserMsg('summarize what we decided'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(disabledGuardRoute.model.id).toBe('claude-haiku-4-5');
+
+      // Cold cache (expired >5m) switches freely even with cacheAwareSwitching: true
+      mockState.currentConfig.cacheAwareSwitching = true;
+      mockState.lastDecision = opusPrevDecision;
+      const coldAssistant = createRichAssistantMsg(
+        'anthropic',
+        'claude-fable-5-1',
+        { cacheRead: 100_000, output: 800 },
+        Date.now() - 400_000,
+      );
+      const coldSwitchRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the cache strategy'),
+            coldAssistant,
+            createUserMsg('summarize what we decided'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(coldSwitchRoute.model.id).toBe('claude-haiku-4-5');
+
+      // Budget-exceeded downgrade bypasses warm-cache guard
+      mockState.currentConfig.maxSessionBudget = 0.01;
+      mockState.accumulatedCost = 0.02;
+      mockState.lastDecision = opusPrevDecision;
+      const budgetSwitchRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the cache strategy'),
+            warmAssistant,
+            createUserMsg('design another deep architecture'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(budgetSwitchRoute.model.id).toBe('claude-haiku-4-5');
+      expect(mockState.lastDecision?.isBudgetForced).toBe(true);
+      mockState.currentConfig.maxSessionBudget = undefined;
+      mockState.accumulatedCost = 0;
+
+      // Cooled-down warm model is NOT kept by the cache-cost guard
+      mockState.modelCooldowns = new Map([
+        [
+          'anthropic/claude-fable-5-1',
+          { until: Date.now() + 60_000, status: 429 },
+        ],
+      ]);
+      mockState.lastDecision = opusPrevDecision;
+      const cooledDownSwitchRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the cache strategy'),
+            warmAssistant,
+            createUserMsg('summarize what we decided'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(cooledDownSwitchRoute.model.id).toBe('claude-haiku-4-5');
+      mockState.modelCooldowns = new Map();
+    });
+
+    it('should apply cross-tier fallback affinity on warm non-upgrades without blocking upgrades or budget downgrades', async () => {
+      const claudeOpus = createPricedModel(
+        'anthropic',
+        'claude-fable-5-1',
+        { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
+        { promptCache: { short: 300, long: 3600 } },
+      );
+      const claudeSonnet = createPricedModel(
+        'anthropic',
+        'claude-sonnet-5-5',
+        { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+        { promptCache: { short: 300, long: 3600 } },
+      );
+      const gptSol = createPricedModel('openai-codex', 'gpt-6.2-sol', {
+        input: 4,
+        output: 20,
+        cacheRead: 0.4,
+        cacheWrite: 5,
+      });
+
+      const catalog: Record<string, Model<Api>> = {
+        'anthropic/claude-fable-5-1': claudeOpus,
+        'anthropic/claude-sonnet-5-5': claudeSonnet,
+        'openai-codex/gpt-6.2-sol': gptSol,
+      };
+      mockState.currentModelRegistry = {
+        find: (p, id) => catalog[`${p}/${id}`],
+      };
+      mockState.lastExtensionContext = {
+        modelRegistry: mockState.currentModelRegistry,
+      };
+      mockState.currentConfig = normalizeConfig({
+        cacheAwareSwitching: true,
+        profiles: {
+          balanced: {
+            high: {
+              model: 'anthropic/claude-fable-5-1',
+              thinking: 'high',
+              fallbacks: ['openai-codex/gpt-6.2-sol'],
+            },
+            medium: {
+              model: 'anthropic/claude-sonnet-5-5',
+              thinking: 'medium',
+              fallbacks: ['openai-codex/gpt-6.2-sol'],
+            },
+          },
+        },
+      }).config;
+
+      const vm = registerBalancedVm();
+
+      // 1. High fell back to gpt-6.2-sol (warm 80k cache); next turn routes to medium ->
+      //    prefers warm fallback gpt-6.2-sol (also in medium.fallbacks) instead of rebuilding cache on sonnet!
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'openai-codex',
+        targetModelId: 'gpt-6.2-sol',
+        targetLabel: 'openai-codex/gpt-6.2-sol',
+        reasoning: 'Fallback to gpt-6.2-sol',
+        thinking: 'high',
+        isFallback: true,
+        timestamp: Date.now() - 30_000,
+      };
+      const warmSolReply = createRichAssistantMsg(
+        'openai-codex',
+        'gpt-6.2-sol',
+        { cacheRead: 80_000, output: 800 },
+        Date.now() - 30_000,
+      );
+      const affinityRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the API'),
+            warmSolReply,
+            createUserMsg('implement the changes now'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(affinityRoute.model.id).toBe('gpt-6.2-sol');
+      expect(mockState.lastDecision?.tier).toBe('medium');
+      expect(mockState.lastDecision?.isFallback).toBe(true);
+
+      // 2. Explicit pin to medium uses medium's primary rather than warm cross-tier fallback
+      mockState.pinnedTierByProfile.balanced = 'medium';
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'openai-codex',
+        targetModelId: 'gpt-6.2-sol',
+        targetLabel: 'openai-codex/gpt-6.2-sol',
+        reasoning: 'Fallback to gpt-6.2-sol',
+        thinking: 'high',
+        isFallback: true,
+        timestamp: Date.now() - 30_000,
+      };
+      const pinnedMediumRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the API'),
+            warmSolReply,
+            createUserMsg('implement the changes now'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(pinnedMediumRoute.model.id).toBe('claude-sonnet-5-5');
+      delete mockState.pinnedTierByProfile.balanced;
+
+      // 3. Upgrade (medium -> high) must NEVER stay stuck on medium's warm model even if listed in high.fallbacks
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'medium',
+        phase: 'implementation',
+        targetProvider: 'openai-codex',
+        targetModelId: 'gpt-6.2-sol',
+        targetLabel: 'openai-codex/gpt-6.2-sol',
+        reasoning: 'Implementation on sol',
+        thinking: 'medium',
+        isFallback: true,
+        timestamp: Date.now() - 30_000,
+      };
+      const upgradeRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('fix typo'),
+            warmSolReply,
+            createUserMsg('think hard about the distributed architecture'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(upgradeRoute.model.id).toBe('claude-fable-5-1');
+      expect(mockState.lastDecision?.tier).toBe('high');
+      expect(mockState.lastDecision?.isFallback).toBeUndefined();
     });
   });
 });

@@ -174,6 +174,7 @@ export const registerCommands = <
       `Selected profile: ${state.selectedProfile ?? 'none'}`,
       `Selected profile pin: ${state.selectedProfile ? (state.pinnedTierByProfile[state.selectedProfile] ?? 'auto') : 'none'}`,
       `Auto-pin first turn: ${state.currentConfig.autoPinFirstTurnDecision ? 'on' : 'off'}`,
+      `Cache-aware switching: ${state.currentConfig.cacheAwareSwitching !== false ? 'on' : 'off'}`,
       `Pins by profile: ${formatPinSummary(state.pinnedTierByProfile)}`,
       `Thinking overrides: ${formatThinkingSummary(state.thinkingByProfile)}`,
       `Widget: ${state.widgetEnabled ? 'on' : 'off'}`,

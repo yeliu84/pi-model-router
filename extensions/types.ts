@@ -82,7 +82,17 @@ export interface ClassifierCallOptions {
   signal?: AbortSignal;
   sessionId?: string;
   userMessage?: Message;
+  warmCacheTokens?: number;
   onUsage?: (record: UsageRecord) => void;
+}
+
+export interface WarmCacheInfo {
+  model: Model<Api>;
+  modelRef: string;
+  prefixTokens: number;
+  lastOutputTokens: number;
+  ageMs: number;
+  ttlMs: number;
 }
 
 export interface ModelCooldownEntry {
@@ -274,6 +284,7 @@ export interface RouterProfile {
 export interface RouterConfig {
   debug?: boolean;
   autoPinFirstTurnDecision?: boolean;
+  cacheAwareSwitching?: boolean;
   classifierModel?: ClassifierConfig;
   phaseBias?: number;
   maxSessionBudget?: number;

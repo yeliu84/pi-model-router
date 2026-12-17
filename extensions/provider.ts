@@ -30,6 +30,7 @@ import type {
 } from './types';
 import {
   profileNames,
+  resolveProfileName,
   parseCanonicalModelRef,
   parsePositiveNumber,
   findModelByRef,
@@ -53,7 +54,7 @@ import {
   hasImageAttachment,
   resolveTurnUserMessage,
 } from './routing';
-import { isSameVirtualRouterState } from './state';
+import { isRoutingDecision, isSameVirtualRouterState } from './state';
 import {
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_TOKENS,
@@ -199,7 +200,7 @@ export const parseRetryAfterMs = (
   return undefined;
 };
 
-export const pruneExpiredCooldowns = (
+const pruneExpiredCooldowns = (
   cooldowns: Map<string, ModelCooldownEntry> | undefined,
   now = Date.now(),
 ): void => {
@@ -592,7 +593,7 @@ export interface RouterProviderActions<TContext = ExtensionContext> {
   syncPiThinkingLevel: (level: ThinkingLevel | undefined) => void;
 }
 
-export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
+const routeVirtualModelRequest = async <TContext = ExtensionContext>(
   request: ModelRouteRequest<VirtualRouterState>,
   ctx: TContext | undefined,
   state: RouterProviderState<TContext>,
@@ -619,7 +620,9 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
     }
 
     const profileName = request.model.id;
-    const profile = state.currentConfig.profiles[profileName];
+    const profile = resolveProfileName(state.currentConfig, profileName)
+      ? state.currentConfig.profiles[profileName]
+      : undefined;
     if (!profile) {
       throw new Error(`Unknown router profile: ${profileName}`);
     }
@@ -748,7 +751,8 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
 
     const pinnedTier = state.pinnedTierByProfile[profileName];
     const previousDecision =
-      request.state?.lastDecision?.profile === profileName
+      isRoutingDecision(request.state?.lastDecision) &&
+      request.state.lastDecision.profile === profileName
         ? request.state.lastDecision
         : state.lastDecision?.profile === profileName
           ? state.lastDecision
@@ -890,7 +894,6 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
         !decision.isRuleMatched &&
         !isBudgetExceeded
       ) {
-        let classifierUsageRecorded = false;
         const classifierResult = await runClassifier(
           state.currentConfig.classifierModel.model,
           registry,
@@ -903,7 +906,6 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
             sessionId,
             userMessage: turnUserMessage,
             onUsage: (record) => {
-              classifierUsageRecorded = true;
               if (actions.recordClassifierUsage) {
                 actions.recordClassifierUsage(record);
               } else {
@@ -915,9 +917,6 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
             },
           },
         );
-        if (!classifierUsageRecorded && classifierResult?.cost) {
-          state.accumulatedCost += classifierResult.cost;
-        }
         request.signal?.throwIfAborted();
         if (classifierResult) {
           const classifiedTier = resolveAvailableTier(
@@ -1184,6 +1183,26 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
   }
 };
 
+const getRegisteredProfileIds = (lastRegisteredModels: string): string[] =>
+  lastRegisteredModels
+    ? lastRegisteredModels
+        .split(',')
+        .map((entry) => entry.split(':')[0])
+        .filter(Boolean)
+    : [];
+
+export const unregisterRouterProvider = (
+  pi: {
+    unregisterVirtualModel?: (provider: string, id: string) => void;
+  },
+  state: Pick<RouterProviderState, 'lastRegisteredModels'>,
+): void => {
+  for (const prevId of getRegisteredProfileIds(state.lastRegisteredModels)) {
+    pi.unregisterVirtualModel?.('router', prevId);
+  }
+  state.lastRegisteredModels = '';
+};
+
 export const registerRouterProvider = <TContext = ExtensionContext>(
   pi: {
     registerVirtualModel: (
@@ -1245,13 +1264,7 @@ export const registerRouterProvider = <TContext = ExtensionContext>(
     .join(',');
   if (state.lastRegisteredModels === modelsKey) return;
 
-  const previousIds = state.lastRegisteredModels
-    ? state.lastRegisteredModels
-        .split(',')
-        .map((entry) => entry.split(':')[0])
-        .filter(Boolean)
-    : [];
-  for (const prevId of previousIds) {
+  for (const prevId of getRegisteredProfileIds(state.lastRegisteredModels)) {
     if (!profileList.includes(prevId)) {
       pi.unregisterVirtualModel?.('router', prevId);
     }

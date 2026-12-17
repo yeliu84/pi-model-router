@@ -54,7 +54,7 @@ The extension is modularized for maintainability:
 
 The router state is persisted using `pi.appendEntry` with a custom type `router-state`, and out-of-band classifier usage is recorded via `pi.appendUsage` (`kind: "router-classifier"`). This allows the router to:
 
-- Restore the active profile and pins across agent relaunches.
+- Restore pins, thinking overrides, and profile metadata across agent relaunches while treating Pi's active session model (`ctx.model`) as the source of truth.
 - Maintain independent pins and state for different conversation branches.
 - Track accumulated session costs accurately across turns, classifiers, compactions, and `/tree` branch summaries (including root-level summaries) while keeping Pi's native footer and `/session` stats in sync.
 

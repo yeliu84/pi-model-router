@@ -1,7 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import {
   isRouterPersistedState,
+  isRoutingDecision,
   buildPersistedState,
+  cloneThinkingByProfile,
+  sanitizePinByProfile,
   serializePersistedStateSnapshot,
   isSameVirtualRouterState,
 } from './state';
@@ -229,6 +232,34 @@ describe('state.ts', () => {
       ).toBe(false);
       expect(isSameVirtualRouterState(prev, sameNext)).toBe(true);
       expect(isSameVirtualRouterState(prev, changedNext)).toBe(false);
+    });
+
+    it('should sanitize malformed persisted pins, thinking maps, and decisions', () => {
+      const malformedPins = JSON.parse(
+        '{"__proto__":"high","balanced":"medium","bad":"toString"}',
+      ) as unknown;
+      expect(sanitizePinByProfile(malformedPins)).toEqual({
+        balanced: 'medium',
+      });
+
+      const malformedThinking = JSON.parse(
+        '{"__proto__":{"high":"high"},"balanced":{"high":"xhigh","bad":"low","low":"invalid"},"corrupt":"string","empty":{}}',
+      ) as unknown;
+      expect(cloneThinkingByProfile(malformedThinking)).toEqual({
+        balanced: { high: 'xhigh' },
+      });
+
+      expect(isRoutingDecision(baseDecision)).toBe(true);
+      expect(isRoutingDecision({ ...baseDecision, tier: 'toString' })).toBe(
+        false,
+      );
+      expect(
+        isRouterPersistedState({
+          enabled: true,
+          selectedProfile: 'balanced',
+          timestamp: Number.NaN,
+        }),
+      ).toBe(false);
     });
   });
 });

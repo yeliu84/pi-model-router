@@ -78,7 +78,7 @@ export const formatCooldownSummary = (
   return entries.length > 0 ? entries.join(', ') : undefined;
 };
 
-export const formatUnsupportedThinkingWarning = (
+const formatUnsupportedThinkingWarning = (
   scope: RouterTier | 'all',
   level: ThinkingLevel,
   unsupported: string[],

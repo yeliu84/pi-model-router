@@ -256,7 +256,7 @@ describe('commands.ts', () => {
     });
 
     it('should handle help, ?, reload, profile switches, and backward-compatible profile shortcuts', async () => {
-      const { actions, ctx, cmd } = setupCommand();
+      const { state, actions, ctx, cmd } = setupCommand();
 
       await cmd.handler('help', ctx);
       expect(ctx.ui.notify).toHaveBeenLastCalledWith(
@@ -274,6 +274,8 @@ describe('commands.ts', () => {
         preserveDebug: true,
       });
       expect(actions.ensureValidActiveRouterProfile).toHaveBeenCalledWith(ctx);
+      expect(actions.persistState).toHaveBeenCalled();
+      expect(actions.updateStatus).toHaveBeenCalledWith(ctx);
 
       await cmd.handler('profile cheap', ctx);
       expect(actions.switchToRouterProfile).toHaveBeenCalledWith('cheap', ctx);
@@ -295,10 +297,16 @@ describe('commands.ts', () => {
       await cmd.handler('cheap', ctx);
       expect(ctx.ui.notify).not.toHaveBeenCalled();
 
-      // Non-UI profile without args lists available profiles
+      // Non-UI profile without args lists available profiles (and renders "none" when unset)
       await cmd.handler('profile', ctx);
-      expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect(ctx.ui.notify).toHaveBeenLastCalledWith(
         expect.stringContaining('Current profile: balanced'),
+        'info',
+      );
+      state.selectedProfile = undefined;
+      await cmd.handler('profile', ctx);
+      expect(ctx.ui.notify).toHaveBeenLastCalledWith(
+        expect.stringContaining('Current profile: none'),
         'info',
       );
     });
@@ -539,6 +547,7 @@ describe('commands.ts', () => {
       ['help extra', 'Usage: /router help (no arguments)'],
       ['balanced extra', 'no extra arguments allowed'],
       ['nonexistent', 'Unknown router subcommand: nonexistent'],
+      ['toString', 'Unknown router subcommand: toString'],
     ])(
       'should report error for invalid invocation %j',
       async (input, expected) => {

@@ -43,6 +43,9 @@ export const isObjectRecord = (
 ): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+export const isSafeObjectKey = (key: string): boolean =>
+  key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+
 export const isThinkingLevel = (value: unknown): value is ThinkingLevel =>
   typeof value === 'string' && THINKING_LEVELS.includes(value as ThinkingLevel);
 
@@ -93,8 +96,8 @@ export const resolveModelRef = (
   ref: string,
   models: Record<string, ModelDefinition> | undefined,
 ): { canonicalRef: string; definition?: ModelDefinition } => {
-  const definition = models?.[ref];
-  if (definition) {
+  if (models && Object.hasOwn(models, ref)) {
+    const definition = models[ref];
     return { canonicalRef: definition.model, definition };
   }
   return { canonicalRef: ref };
@@ -114,9 +117,15 @@ export const mergeConfig = (
   base: RouterConfig,
   override: Partial<RouterConfig>,
 ): RouterConfig => {
-  const mergedProfiles: Record<string, RouterProfile> = { ...base.profiles };
+  const mergedProfiles: Record<string, RouterProfile> = {};
+  for (const [name, profile] of Object.entries(base.profiles)) {
+    if (isSafeObjectKey(name)) mergedProfiles[name] = profile;
+  }
   for (const [name, profile] of Object.entries(override.profiles ?? {})) {
-    const existing = mergedProfiles[name];
+    if (!isSafeObjectKey(name)) continue;
+    const existing = Object.hasOwn(mergedProfiles, name)
+      ? mergedProfiles[name]
+      : undefined;
     const nextProfile = profile as Partial<RouterProfile>;
     mergedProfiles[name] = {
       high: mergeTier(existing?.high, nextProfile.high),
@@ -125,10 +134,12 @@ export const mergeConfig = (
     };
   }
 
-  const mergedModels: Record<string, ModelDefinition> = {
-    ...(base.models ?? {}),
-    ...(override.models ?? {}),
-  };
+  const mergedModels: Record<string, ModelDefinition> = {};
+  for (const source of [base.models, override.models]) {
+    for (const [alias, def] of Object.entries(source ?? {})) {
+      if (isSafeObjectKey(alias)) mergedModels[alias] = def;
+    }
+  }
 
   return {
     debug: override.debug ?? base.debug,
@@ -175,6 +186,7 @@ export const normalizeModelsMap = (
   if (!raw || !isObjectRecord(raw)) return result;
 
   for (const [alias, entry] of Object.entries(raw)) {
+    if (!isSafeObjectKey(alias)) continue;
     if (!isObjectRecord(entry)) {
       warnings.push(
         `Ignored invalid model definition "${alias}": expected an object.`,
@@ -357,6 +369,7 @@ export const normalizeConfig = (
   const rawProfiles = isObjectRecord(raw.profiles) ? raw.profiles : {};
 
   for (const [name, profile] of Object.entries(rawProfiles)) {
+    if (!isSafeObjectKey(name)) continue;
     const profileObj = isObjectRecord(profile) ? profile : undefined;
     const high = normalizeTierConfig(
       profileObj?.high,
@@ -519,12 +532,10 @@ export const profileNames = (config: RouterConfig): string[] => {
 export const resolveProfileName = (
   config: RouterConfig,
   requested?: string,
-): string | undefined => {
-  if (requested && config.profiles[requested]) {
-    return requested;
-  }
-  return undefined;
-};
+): string | undefined =>
+  requested && Object.hasOwn(config.profiles, requested)
+    ? requested
+    : undefined;
 
 export const findModelByRef = <TModel>(
   modelRef: string | undefined,

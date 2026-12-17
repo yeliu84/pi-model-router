@@ -1,10 +1,32 @@
 import type {
   RouterPinByProfile,
   RouterThinkingByProfile,
+  RouterThinkingByTier,
   RoutingDecision,
   RouterPersistedState,
   VirtualRouterState,
 } from './types';
+import {
+  isObjectRecord,
+  isRouterTier,
+  isSafeObjectKey,
+  isThinkingLevel,
+} from './config';
+
+export const isRoutingDecision = (value: unknown): value is RoutingDecision =>
+  isObjectRecord(value) &&
+  typeof value.profile === 'string' &&
+  isRouterTier(value.tier) &&
+  (value.phase === 'planning' ||
+    value.phase === 'implementation' ||
+    value.phase === 'lightweight') &&
+  typeof value.targetProvider === 'string' &&
+  typeof value.targetModelId === 'string' &&
+  typeof value.targetLabel === 'string' &&
+  typeof value.reasoning === 'string' &&
+  isThinkingLevel(value.thinking) &&
+  typeof value.timestamp === 'number' &&
+  Number.isFinite(value.timestamp);
 
 const normalizeDecisionForSnapshot = (
   decision: RoutingDecision,
@@ -30,20 +52,21 @@ export const serializePersistedStateSnapshot = (
   JSON.stringify({
     ...persisted,
     timestamp: 0,
-    lastDecision: persisted.lastDecision
+    lastDecision: isRoutingDecision(persisted.lastDecision)
       ? normalizeDecisionForSnapshot(persisted.lastDecision)
       : undefined,
-    debugHistory: persisted.debugHistory
-      ?.filter((d): d is RoutingDecision => Boolean(d))
-      .map(normalizeDecisionForSnapshot),
+    debugHistory: Array.isArray(persisted.debugHistory)
+      ? persisted.debugHistory
+          .filter(isRoutingDecision)
+          .map(normalizeDecisionForSnapshot)
+      : undefined,
   });
 
 export const isSameVirtualRouterState = (
   prev: VirtualRouterState | undefined,
   next: VirtualRouterState,
 ): boolean =>
-  prev?.lastDecision !== undefined &&
-  prev.lastDecision !== null &&
+  isRoutingDecision(prev?.lastDecision) &&
   prev.phase === next.phase &&
   prev.tier === next.tier &&
   JSON.stringify(normalizeDecisionForSnapshot(prev.lastDecision)) ===
@@ -51,24 +74,40 @@ export const isSameVirtualRouterState = (
 
 export const isRouterPersistedState = (
   value: unknown,
-): value is RouterPersistedState => {
-  if (typeof value !== 'object' || value === null) {
-    return false;
+): value is RouterPersistedState =>
+  isObjectRecord(value) &&
+  typeof value.enabled === 'boolean' &&
+  typeof value.selectedProfile === 'string' &&
+  typeof value.timestamp === 'number' &&
+  Number.isFinite(value.timestamp);
+
+export const sanitizePinByProfile = (value: unknown): RouterPinByProfile => {
+  const sanitized: RouterPinByProfile = {};
+  if (!isObjectRecord(value)) return sanitized;
+  for (const [profile, tier] of Object.entries(value)) {
+    if (isSafeObjectKey(profile) && isRouterTier(tier)) {
+      sanitized[profile] = tier;
+    }
   }
-  const v = value as Record<string, unknown>;
-  return (
-    typeof v.enabled === 'boolean' &&
-    typeof v.selectedProfile === 'string' &&
-    typeof v.timestamp === 'number'
-  );
+  return sanitized;
 };
 
 export const cloneThinkingByProfile = (
-  thinkingByProfile: RouterThinkingByProfile,
+  thinkingByProfile: unknown,
 ): RouterThinkingByProfile => {
   const cloned: RouterThinkingByProfile = {};
+  if (!isObjectRecord(thinkingByProfile)) return cloned;
   for (const [profile, tiers] of Object.entries(thinkingByProfile)) {
-    if (tiers) cloned[profile] = { ...tiers };
+    if (!isSafeObjectKey(profile) || !isObjectRecord(tiers)) continue;
+    const tierMap: RouterThinkingByTier = {};
+    let hasTier = false;
+    for (const [tier, level] of Object.entries(tiers)) {
+      if (isRouterTier(tier) && isThinkingLevel(level)) {
+        tierMap[tier] = level;
+        hasTier = true;
+      }
+    }
+    if (hasTier) cloned[profile] = tierMap;
   }
   return cloned;
 };

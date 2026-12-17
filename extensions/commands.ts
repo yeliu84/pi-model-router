@@ -15,6 +15,7 @@ import type {
 } from './types';
 import {
   profileNames,
+  resolveProfileName,
   THINKING_LEVELS,
   ROUTER_PIN_VALUES,
   ROUTER_TIERS,
@@ -68,7 +69,7 @@ export const registerCommands = <
     persistState: () => void;
     updateStatus: (ctx: TCtx) => void;
     reloadConfig: (ctx?: TCtx, options?: { preserveDebug?: boolean }) => void;
-    ensureValidActiveRouterProfile: (ctx: TCtx) => Promise<void>;
+    ensureValidActiveRouterProfile: (ctx: TCtx) => Promise<void> | void;
     switchToRouterProfile: (
       profileName: string,
       ctx: TCtx,
@@ -245,7 +246,7 @@ export const registerCommands = <
         profileName = interactive.value;
       } else {
         ctx.ui.notify(
-          `Current profile: ${state.selectedProfile}. Available: ${names.join(', ')}`,
+          `Current profile: ${state.selectedProfile ?? 'none'}. Available: ${names.join(', ')}`,
           'info',
         );
         return;
@@ -557,8 +558,11 @@ export const registerCommands = <
       ctx.ui.notify('Usage: /router reload (no arguments)', 'error');
       return;
     }
+    actions.syncTrailingUsage?.(ctx, { persist: false });
     actions.reloadConfig(ctx, { preserveDebug: true });
     await actions.ensureValidActiveRouterProfile(ctx);
+    actions.persistState();
+    actions.updateStatus(ctx);
     ctx.ui.notify(
       `Router config reloaded. Profiles: ${profileNames(state.currentConfig).join(', ')}`,
       'info',
@@ -703,7 +707,7 @@ export const registerCommands = <
         default:
           if (subcommand) {
             // Check if subcommand is actually a profile name (backwards compatible-ish with /router-on)
-            if (state.currentConfig.profiles[subcommand]) {
+            if (resolveProfileName(state.currentConfig, subcommand)) {
               if (subArgs.length > 0) {
                 ctx.ui.notify(
                   `Usage: /router ${subcommand} (no extra arguments allowed)`,

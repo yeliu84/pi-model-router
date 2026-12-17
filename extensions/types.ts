@@ -37,7 +37,6 @@ export type {
 };
 
 export type RouterTier = 'high' | 'medium' | 'low';
-export type RouterPin = RouterTier | 'auto';
 export type RouterPhase = 'planning' | 'implementation' | 'lightweight';
 export type RouterPinByProfile = Partial<Record<string, RouterTier>>;
 export type RouterThinkingByTier = Partial<Record<RouterTier, ThinkingLevel>>;
@@ -57,8 +56,6 @@ export interface RouterModelCapabilityLookup {
       }
     | undefined;
 }
-
-export type RouterModelLookup = Pick<ExtensionContext['modelRegistry'], 'find'>;
 
 export type RouterModelRegistry = Pick<
   ExtensionContext['modelRegistry'],
@@ -130,7 +127,7 @@ export interface RouterCommandContext {
       opts?: ExtensionUIDialogOptions,
     ) => Promise<string | undefined>;
   };
-  modelRegistry: RouterModelLookup;
+  modelRegistry: Pick<ExtensionContext['modelRegistry'], 'find'>;
   model: Pick<Model<Api>, 'provider' | 'id'> | undefined;
 }
 
@@ -189,7 +186,6 @@ export interface RouterExtensionAPI<
     model: RouterVirtualModelDefinition<VirtualRouterState, TCtx>,
   ) => void;
   unregisterVirtualModel?: (provider: string, id: string) => void;
-  registerProvider?: ExtensionAPI['registerProvider'];
   registerCommand: (
     name: string,
     options: {
@@ -212,6 +208,7 @@ export interface RouterExtensionAPI<
   on(
     event:
       | 'session_start'
+      | 'session_shutdown'
       | 'session_tree'
       | 'session_compact'
       | 'turn_start'

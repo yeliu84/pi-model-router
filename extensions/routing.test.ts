@@ -438,6 +438,73 @@ describe('routing.ts', () => {
       expect(biased.tier).toBe('high');
       expect(biased.phase).toBe('planning');
       expect(biased.reasoning).toContain('planning-phase bias');
+
+      // Short exploratory follow-ups in planning stay on high instead of falling through to low
+      const shortExploratory = decideRouting(
+        createUserCtx('what about retries?'),
+        'p',
+        profile,
+        previous,
+        undefined,
+        undefined,
+        0.5,
+      );
+      expect(shortExploratory.tier).toBe('high');
+      expect(shortExploratory.phase).toBe('planning');
+
+      const shortAffirmative = decideRouting(
+        createUserCtx('yes, sounds good'),
+        'p',
+        profile,
+        previous,
+        undefined,
+        undefined,
+        0.5,
+      );
+      expect(shortAffirmative.tier).toBe('high');
+      expect(shortAffirmative.phase).toBe('planning');
+
+      // Once assistant emitted a plan, a short confirmation transitions to medium (not low)
+      const afterPlan = decideRouting(
+        {
+          messages: [
+            createAssistantMsg('Plan:\n1. Add cache guard\n2. Add tests'),
+            createUserMsg('sounds good'),
+          ],
+        },
+        'p',
+        profile,
+        previous,
+        undefined,
+        undefined,
+        0.5,
+      );
+      expect(afterPlan.tier).toBe('medium');
+      expect(afterPlan.phase).toBe('implementation');
+
+      // Explicit low hints, summary keywords, and phaseBias=0 still route to low
+      expect(
+        decideRouting(
+          createUserCtx('fast answer'),
+          'p',
+          profile,
+          previous,
+          undefined,
+          undefined,
+          0.5,
+        ).tier,
+      ).toBe('low');
+      expect(
+        decideRouting(
+          createUserCtx('ok'),
+          'p',
+          profile,
+          previous,
+          undefined,
+          undefined,
+          0,
+        ).tier,
+      ).toBe('low');
     });
 
     it('should detect implementation from previous phase, tool results, or recent plan:, and default moderate prompts to medium', () => {
@@ -1453,6 +1520,89 @@ describe('routing.ts', () => {
       expect(classifyFn.mock.calls[0][0]).toBe(primaryText);
       expect(classifyFn.mock.calls[1][0]).toBe(primaryVision);
       expect(fallbackRes?.reasoning).toContain('opencode-go/jev-1.14');
+    });
+
+    it('should scale native classifier downgrade hysteresis with warm cached context size without blocking upgrades', async () => {
+      const nativeClassifier = createNativeClassifier();
+
+      // 1. Borderline downgrade (high -> medium, conf=0.45):
+      //    - Cold / small context: switches to medium (0.45 >= 0.25)
+      //    - Warm 100k context: stays on high (0.45 < 0.55 and biased score favors high)
+      const downgradeClassify = vi.fn().mockResolvedValue(
+        createClassifyResult('medium', {
+          probabilities: { high: 0.38, medium: 0.52, low: 0.1 },
+          confidence: 0.45,
+        }),
+      );
+      const registry = {
+        ...mockRegistry,
+        findOfType: vi.fn().mockReturnValue(nativeClassifier),
+        classify: downgradeClassify,
+      };
+
+      const coldRes = await runNativeClassifier(
+        'typesafe/jev-latest',
+        registry,
+        context,
+        'planning',
+        0.5,
+      );
+      expect(coldRes?.tier).toBe('medium');
+
+      const smallWarmRes = await runNativeClassifier(
+        'typesafe/jev-latest',
+        registry,
+        context,
+        'planning',
+        0.5,
+        { warmCacheTokens: 15_000 },
+      );
+      expect(smallWarmRes?.tier).toBe('medium');
+
+      const largeWarmRes = await runNativeClassifier(
+        'typesafe/jev-latest',
+        registry,
+        context,
+        'planning',
+        0.5,
+        { warmCacheTokens: 100_000 },
+      );
+      expect(largeWarmRes?.tier).toBe('high');
+      expect(largeWarmRes?.reasoning).toContain('[phase-biased from medium]');
+
+      // 2. High-confidence downgrade (conf=0.80 >= 0.55) still passes through
+      downgradeClassify.mockResolvedValueOnce(
+        createClassifyResult('low', {
+          probabilities: { high: 0.05, medium: 0.1, low: 0.85 },
+          confidence: 0.8,
+        }),
+      );
+      const decisiveRes = await runNativeClassifier(
+        'typesafe/jev-latest',
+        registry,
+        context,
+        'planning',
+        0.5,
+        { warmCacheTokens: 100_000 },
+      );
+      expect(decisiveRes?.tier).toBe('low');
+
+      // 3. Upgrade (medium -> high, conf=0.45) is NEVER blocked by warm-cache hysteresis
+      downgradeClassify.mockResolvedValueOnce(
+        createClassifyResult('high', {
+          probabilities: { high: 0.52, medium: 0.38, low: 0.1 },
+          confidence: 0.45,
+        }),
+      );
+      const upgradeRes = await runNativeClassifier(
+        'typesafe/jev-latest',
+        registry,
+        context,
+        'implementation',
+        0.5,
+        { warmCacheTokens: 100_000 },
+      );
+      expect(upgradeRes?.tier).toBe('high');
     });
   });
 });

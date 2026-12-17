@@ -19,6 +19,11 @@
       "default": false,
       "description": "Automatically pin the active router profile to the tier selected on the first turn of a conversation. Use '/router pin auto' to unpin and return to dynamic per-turn routing."
     },
+    "cacheAwareSwitching": {
+      "type": "boolean",
+      "default": true,
+      "description": "Avoid downgrading off a warm prompt cache when rebuilding the prefix on a cheaper model costs more than a cached read, scale native classifier downgrade hysteresis with warm cached context size, and prefer warm cross-tier fallbacks on non-upgrades."
+    },
     "classifierModel": {
       "description": "Classifier model used to categorize user intent. Accepts \"auto\" (uses available Pi native decision models — sorting by Pi 1.9.0's cross-provider Model.rank and preferring vision-capable classifiers and vision-capable cross-provider fallbacks when images are attached — such as Jev, Radius, GitHub Copilot gpt-6-luna-decisions / microsoft-decision-1, OpenCode Zen/Go, Baseten, Clef, OpenAI GPT-6 Luna, OpenRouter System One, or llama.cpp classifier), a model alias from \"models\", a canonical \"provider/model\" reference, or an object with \"model\" and optional \"thinking\".",
       "oneOf": [

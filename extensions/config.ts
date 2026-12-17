@@ -134,6 +134,8 @@ export const mergeConfig = (
     debug: override.debug ?? base.debug,
     autoPinFirstTurnDecision:
       override.autoPinFirstTurnDecision ?? base.autoPinFirstTurnDecision,
+    cacheAwareSwitching:
+      override.cacheAwareSwitching ?? base.cacheAwareSwitching,
     classifierModel: override.classifierModel ?? base.classifierModel,
     phaseBias: override.phaseBias ?? base.phaseBias,
     maxSessionBudget: override.maxSessionBudget ?? base.maxSessionBudget,
@@ -474,6 +476,10 @@ export const normalizeConfig = (
         typeof raw.autoPinFirstTurnDecision === 'boolean'
           ? raw.autoPinFirstTurnDecision
           : false,
+      cacheAwareSwitching:
+        typeof raw.cacheAwareSwitching === 'boolean'
+          ? raw.cacheAwareSwitching
+          : true,
       classifierModel,
       phaseBias,
       maxSessionBudget,

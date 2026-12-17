@@ -29,6 +29,10 @@ import {
   isRouterTier,
   ROUTER_TIERS,
 } from './config';
+import {
+  WARM_CACHE_HYSTERESIS_MIN_TOKENS,
+  WARM_CACHE_HYSTERESIS_MAX_TOKENS,
+} from './constants';
 
 const TIER_CRITERIA: Record<RouterTier, string> = {
   high: 'Architecture, design, planning, tradeoff analysis, broad debugging, large refactors, or codebase research',
@@ -302,7 +306,7 @@ export const buildRoutingDecision = (
   };
 };
 
-const TIER_RANK: Readonly<Record<RouterTier, number>> = {
+export const TIER_RANK: Readonly<Record<RouterTier, number>> = {
   low: 1,
   medium: 2,
   high: 3,
@@ -334,6 +338,44 @@ const EXPLICIT_LOW_HINTS = [
   'tiny',
   'small',
 ] as const;
+
+export const hasExplicitLowHint = (promptLower: string): boolean =>
+  containsAny(promptLower, EXPLICIT_LOW_HINTS);
+
+export const hasExplicitTierHint = (promptLower: string): boolean =>
+  containsAny(promptLower, EXPLICIT_HIGH_HINTS) ||
+  hasExplicitLowHint(promptLower);
+
+export const matchesCustomRule = (
+  promptLower: string,
+  rules?: readonly RoutingRule[],
+): { tier: RouterTier; reason: string } | undefined => {
+  if (!rules) return undefined;
+  let highestTier: RouterTier | undefined;
+  let winningRule: RoutingRule | undefined;
+
+  for (const rule of rules) {
+    const matches = Array.isArray(rule.matches) ? rule.matches : [rule.matches];
+    const lowercaseMatches = matches.map((m) => m.toLowerCase());
+    if (containsAny(promptLower, lowercaseMatches)) {
+      if (!highestTier || TIER_RANK[rule.tier] > TIER_RANK[highestTier]) {
+        highestTier = rule.tier;
+        winningRule = rule;
+      }
+    }
+  }
+
+  if (!winningRule || !highestTier) return undefined;
+  const matches = Array.isArray(winningRule.matches)
+    ? winningRule.matches
+    : [winningRule.matches];
+  return {
+    tier: highestTier,
+    reason:
+      winningRule.reason ??
+      `Matched custom routing rule for: ${matches.join(', ')}`,
+  };
+};
 
 const PLANNING_KEYWORDS = [
   'plan',
@@ -421,34 +463,12 @@ export const decideRouting = (
     const prompt = getLastUserText(context, userMessage).toLowerCase();
 
     // Check custom rules first
-    if (rules) {
-      let highestTier: RouterTier | undefined;
-      let winningRule: RoutingRule | undefined;
-
-      for (const rule of rules) {
-        const matches = Array.isArray(rule.matches)
-          ? rule.matches
-          : [rule.matches];
-        const lowercaseMatches = matches.map((m) => m.toLowerCase());
-        if (containsAny(prompt, lowercaseMatches)) {
-          if (!highestTier || TIER_RANK[rule.tier] > TIER_RANK[highestTier]) {
-            highestTier = rule.tier;
-            winningRule = rule;
-          }
-        }
-      }
-
-      if (winningRule && highestTier) {
-        tier = highestTier;
-        phase = phaseForTier(tier);
-        const matches = Array.isArray(winningRule.matches)
-          ? winningRule.matches
-          : [winningRule.matches];
-        reasoning =
-          winningRule.reason ??
-          `Matched custom routing rule for: ${matches.join(', ')}`;
-        isRuleMatched = true;
-      }
+    const matchedRule = matchesCustomRule(prompt, rules);
+    if (matchedRule) {
+      tier = matchedRule.tier;
+      phase = phaseForTier(tier);
+      reasoning = matchedRule.reason;
+      isRuleMatched = true;
     }
 
     if (!isRuleMatched) {
@@ -513,7 +533,9 @@ export const decideRouting = (
       } else if (
         previousDecision?.phase === 'planning' &&
         !hasTools() &&
-        wordCount > lowThreshold
+        phaseBias > 0 &&
+        (wordCount > lowThreshold ||
+          !getRecentConversationText(context).includes('plan:'))
       ) {
         phase = 'planning';
         tier = 'high';
@@ -699,7 +721,7 @@ export const runNativeClassifier = async (
   signalOrOptions?: AbortSignal | ClassifierCallOptions,
 ): Promise<ClassifierDecisionResult | undefined> => {
   if (!modelRegistry.classify) return undefined;
-  const { signal, sessionId, userMessage, onUsage } =
+  const { signal, sessionId, userMessage, warmCacheTokens, onUsage } =
     normalizeClassifierCallOptions(signalOrOptions);
   if (signal?.aborted) return undefined;
 
@@ -833,18 +855,32 @@ export const runNativeClassifier = async (
     ? answer.choice
     : undefined;
 
-  if (
-    currentPhase &&
-    phaseBias > 0 &&
-    answer.confidence < 0.25 &&
-    answer.probabilities
-  ) {
+  if (currentPhase && phaseBias > 0 && answer.probabilities) {
     const phaseTier = tierForPhase(currentPhase);
-    const scoreFor = (t: RouterTier) =>
-      (answer.probabilities[t] ?? 0) + (t === phaseTier ? phaseBias * 0.15 : 0);
-    selectedTier = ROUTER_TIERS.reduce((best, t) =>
-      scoreFor(t) > scoreFor(best) ? t : best,
-    );
+    const isDowngrade =
+      selectedTier !== undefined &&
+      TIER_RANK[selectedTier] < TIER_RANK[phaseTier];
+    const warmScale =
+      isDowngrade &&
+      typeof warmCacheTokens === 'number' &&
+      Number.isFinite(warmCacheTokens) &&
+      warmCacheTokens > WARM_CACHE_HYSTERESIS_MIN_TOKENS
+        ? Math.min(
+            1,
+            (warmCacheTokens - WARM_CACHE_HYSTERESIS_MIN_TOKENS) /
+              (WARM_CACHE_HYSTERESIS_MAX_TOKENS -
+                WARM_CACHE_HYSTERESIS_MIN_TOKENS),
+          )
+        : 0;
+    const confidenceThreshold = 0.25 + warmScale * 0.3;
+    if (answer.confidence < confidenceThreshold) {
+      const biasBonus = phaseBias * (0.15 + warmScale * 0.15);
+      const scoreFor = (t: RouterTier) =>
+        (answer.probabilities[t] ?? 0) + (t === phaseTier ? biasBonus : 0);
+      selectedTier = ROUTER_TIERS.reduce((best, t) =>
+        scoreFor(t) > scoreFor(best) ? t : best,
+      );
+    }
   }
 
   if (!selectedTier) return undefined;

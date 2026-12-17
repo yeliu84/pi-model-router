@@ -1,10 +1,13 @@
 import {
+  calculateCost,
+  getPromptCacheTtlMs,
   isContextOverflow,
   type Api,
   type Context,
   type Message,
   type Model,
   type SystemMessage,
+  type Usage,
 } from '@earendil-works/pi-ai';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type {
@@ -27,6 +30,7 @@ import type {
   CustomSessionEntry,
   SystemPromptModel,
   UsageRecord,
+  WarmCacheInfo,
 } from './types';
 import {
   profileNames,
@@ -45,12 +49,18 @@ import {
   clampThinkingLevel,
 } from './config';
 import {
+  TIER_RANK,
   phaseForTier,
   resolveAvailableTier,
   buildRoutingDecision,
   decideRouting,
   runClassifier,
   hasImageAttachment,
+  hasExplicitLowHint,
+  hasExplicitTierHint,
+  matchesCustomRule,
+  isSyntheticSummaryMessage,
+  getLastUserText,
   resolveTurnUserMessage,
 } from './routing';
 import { isSameVirtualRouterState } from './state';
@@ -60,6 +70,10 @@ import {
   DEFAULT_RATE_LIMIT_COOLDOWN_MS,
   MIN_RATE_LIMIT_COOLDOWN_MS,
   MAX_RATE_LIMIT_COOLDOWN_MS,
+  DEFAULT_PROMPT_CACHE_TTL_MS,
+  DEFAULT_ESTIMATED_OUTPUT_TOKENS,
+  MIN_ESTIMATED_OUTPUT_TOKENS,
+  MAX_ESTIMATED_OUTPUT_TOKENS,
 } from './constants';
 
 let countedObjects = new WeakSet<object>();
@@ -270,6 +284,224 @@ const estimateMessagesTokens = (messages: readonly Message[]): number => {
     }
   }
   return Math.ceil(chars / 4) + images * 1200;
+};
+
+/**
+ * Detect mid-tool-loop steering messages: Pi delivers steering inside the active
+ * tool loop right after appending toolResult(s), so the last non-system message
+ * before trailing user message(s) is a toolResult (unlike queued follow-ups or
+ * fresh turns, which follow a completed assistant message).
+ */
+export const isMidRunSteering = (messages: readonly Message[]): boolean => {
+  let seenUser = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.role === 'system') continue;
+    if (msg.role === 'user') {
+      if (isSyntheticSummaryMessage(msg)) return false;
+      seenUser = true;
+      continue;
+    }
+    return seenUser && msg.role === 'toolResult';
+  }
+  return false;
+};
+
+const hasPrefixInvalidationAfterLastAssistant = (
+  messages: readonly Message[],
+  lastAssistantIdx: number,
+  branchEntries?: readonly CustomSessionEntry[],
+): boolean => {
+  if (branchEntries && branchEntries.length > 0) {
+    for (let i = branchEntries.length - 1; i >= 0; i--) {
+      const entry = branchEntries[i];
+      if (
+        entry.type === 'compaction' ||
+        entry.type === 'branch_summary' ||
+        entry.type === 'context_edit'
+      ) {
+        return true;
+      }
+      if (
+        entry.type === 'message' &&
+        isObjectRecord(entry.message) &&
+        entry.message.role === 'assistant' &&
+        entry.message.stopReason !== 'error' &&
+        entry.message.stopReason !== 'aborted'
+      ) {
+        break;
+      }
+    }
+  }
+  for (let i = lastAssistantIdx + 1; i < messages.length; i++) {
+    if (isSyntheticSummaryMessage(messages[i])) {
+      return true;
+    }
+  }
+  return false;
+};
+
+export const detectWarmCache = (
+  messages: readonly Message[],
+  branchEntries: readonly CustomSessionEntry[] | undefined,
+  previousTargetRef: string | undefined,
+  registry: RouterModelRegistry,
+  now = Date.now(),
+): WarmCacheInfo | undefined => {
+  if (
+    !previousTargetRef ||
+    process.env.PI_CACHE_RETENTION?.trim().toLowerCase() === 'none'
+  ) {
+    return undefined;
+  }
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (
+      msg.role === 'assistant' &&
+      msg.stopReason !== 'error' &&
+      msg.stopReason !== 'aborted'
+    ) {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  if (lastAssistantIdx === -1) return undefined;
+  const lastAssistant = messages[lastAssistantIdx];
+  if (lastAssistant.role !== 'assistant') return undefined;
+
+  const assistantRef = `${lastAssistant.provider}/${lastAssistant.model}`;
+  if (assistantRef !== previousTargetRef) return undefined;
+  if (
+    hasPrefixInvalidationAfterLastAssistant(
+      messages,
+      lastAssistantIdx,
+      branchEntries,
+    )
+  ) {
+    return undefined;
+  }
+
+  const prevModel = registry.find(lastAssistant.provider, lastAssistant.model);
+  if (
+    !prevModel ||
+    prevModel.api === 'pi-virtual' ||
+    (registry.hasConfiguredAuth && !registry.hasConfiguredAuth(prevModel))
+  ) {
+    return undefined;
+  }
+
+  const usage = lastAssistant.usage;
+  // Providers with explicit cache-write billing (e.g. Anthropic, Codex) report
+  // cached tokens via cacheRead/cacheWrite; if both are 0, nothing was cached.
+  // Providers with silent caching (cacheWrite === 0, e.g. OpenAI, Google) cache
+  // Turn 1's `input` server-side for Turn 2 reads.
+  const cachedTokens = (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
+  const prefixTokens =
+    prevModel.cost.cacheWrite > 0
+      ? cachedTokens
+      : (usage?.input ?? 0) + (usage?.cacheRead ?? 0);
+  if (!Number.isFinite(prefixTokens) || prefixTokens <= 0) {
+    return undefined;
+  }
+
+  const explicitTtlMs = getPromptCacheTtlMs(prevModel, undefined);
+  const hasCheaperCacheReads =
+    (prevModel.cost.cacheRead > 0 || prevModel.cost.cacheWrite > 0) &&
+    prevModel.cost.cacheRead < prevModel.cost.input;
+  const ttlMs =
+    explicitTtlMs ??
+    (hasCheaperCacheReads ? DEFAULT_PROMPT_CACHE_TTL_MS : undefined);
+  if (!ttlMs) return undefined;
+
+  if (
+    typeof lastAssistant.timestamp !== 'number' ||
+    lastAssistant.timestamp <= 0
+  ) {
+    return undefined;
+  }
+  const ageMs = now - lastAssistant.timestamp;
+  if (!Number.isFinite(ageMs) || ageMs >= ttlMs) {
+    return undefined;
+  }
+
+  return {
+    model: prevModel,
+    modelRef: assistantRef,
+    prefixTokens,
+    lastOutputTokens: Math.max(0, usage?.output ?? 0),
+    ageMs: Math.max(0, ageMs),
+    ttlMs,
+  };
+};
+
+const hasModelPricing = (model: Model<Api>): boolean =>
+  model.cost.input > 0 || model.cost.cacheRead > 0 || model.cost.cacheWrite > 0;
+
+const estimateTokenCost = (
+  model: Model<Api>,
+  tokens: Partial<Pick<Usage, 'input' | 'output' | 'cacheRead' | 'cacheWrite'>>,
+): number => {
+  const usage: Usage = {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    ...tokens,
+  };
+  return calculateCost(model, usage).total;
+};
+
+export const evaluateWarmCacheSwitchCost = (
+  warmCache: WarmCacheInfo,
+  nextModel: Model<Api>,
+  newInputTokens: number,
+): {
+  shouldStay: boolean;
+  stayCost: number;
+  switchCost: number;
+} => {
+  if (
+    warmCache.model.provider === nextModel.provider &&
+    warmCache.model.id === nextModel.id
+  ) {
+    return { shouldStay: false, stayCost: 0, switchCost: 0 };
+  }
+  if (!hasModelPricing(warmCache.model) || !hasModelPricing(nextModel)) {
+    return { shouldStay: false, stayCost: 0, switchCost: 0 };
+  }
+  // Both staying and switching must send the previous assistant reply plus the
+  // new user prompt as uncached/newly written input tokens.
+  const deltaInputTokens =
+    Math.max(0, newInputTokens) + Math.max(0, warmCache.lastOutputTokens);
+  const estOutputTokens = Math.min(
+    MAX_ESTIMATED_OUTPUT_TOKENS,
+    Math.max(
+      MIN_ESTIMATED_OUTPUT_TOKENS,
+      warmCache.lastOutputTokens || DEFAULT_ESTIMATED_OUTPUT_TOKENS,
+    ),
+  );
+  const stayCost = estimateTokenCost(warmCache.model, {
+    cacheRead: warmCache.prefixTokens,
+    ...(warmCache.model.cost.cacheWrite > 0
+      ? { cacheWrite: deltaInputTokens }
+      : { input: deltaInputTokens }),
+    output: estOutputTokens,
+  });
+  const totalInput = warmCache.prefixTokens + deltaInputTokens;
+  const switchCost = estimateTokenCost(nextModel, {
+    ...(nextModel.cost.cacheWrite > 0
+      ? { cacheWrite: totalInput }
+      : { input: totalInput }),
+    output: estOutputTokens,
+  });
+  return {
+    shouldStay: stayCost < switchCost,
+    stayCost,
+    switchCost,
+  };
 };
 
 const preferCandidates = (
@@ -683,7 +915,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       };
     };
 
-    const resolveFirstAvailableModel = (candidates: string[]) => {
+    const findFirstAvailableModel = (candidates: string[]) => {
       let lastError: Error | undefined;
       for (let i = 0; i < candidates.length; i++) {
         const modelRef = candidates[i];
@@ -692,8 +924,14 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
           lastError = new Error(resolved.error);
           continue;
         }
-        return { ...resolved, modelRef, index: i };
+        return { resolved: { ...resolved, modelRef, index: i }, lastError };
       }
+      return { resolved: undefined, lastError };
+    };
+
+    const resolveFirstAvailableModel = (candidates: string[]) => {
+      const { resolved, lastError } = findFirstAvailableModel(candidates);
+      if (resolved) return resolved;
       throw (
         lastError ??
         new Error('Failed to resolve any model in the routing chain.')
@@ -840,19 +1078,45 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
 
     const context: Context = { messages: request.messages as Message[] };
     const turnUserMessage = resolveTurnUserMessage(context, branchEntries);
+    const turnPromptLower = getLastUserText(
+      context,
+      turnUserMessage,
+    ).toLowerCase();
     const lastMessage = request.messages.findLast((m) => m.role !== 'system');
     const isContinuation =
       request.reason === 'continuation' ||
       (request.reason !== 'retry' && lastMessage?.role === 'toolResult');
+    const isSteeringContinuation =
+      !isContinuation &&
+      request.reason !== 'retry' &&
+      previousDecision !== undefined &&
+      isMidRunSteering(request.messages) &&
+      !matchesCustomRule(turnPromptLower, state.currentConfig.rules) &&
+      !hasExplicitTierHint(turnPromptLower);
+    const isStickyTurn = isContinuation || isSteeringContinuation;
     const hasChangedPinOnContinuation =
-      isContinuation &&
+      isStickyTurn &&
       pinnedTier !== undefined &&
       pinnedTier !== previousDecision?.tier;
+    const cacheAwareEnabled = state.currentConfig.cacheAwareSwitching !== false;
+    const warmCache =
+      cacheAwareEnabled && !isStickyTurn && request.reason !== 'retry'
+        ? detectWarmCache(
+            request.messages,
+            branchEntries,
+            previousDecision?.targetLabel,
+            registry,
+            now,
+          )
+        : undefined;
+    const newInputTokens = turnUserMessage
+      ? estimateMessagesTokens([turnUserMessage])
+      : 0;
 
     let decision: RoutingDecision;
 
     if (
-      (isContinuation || request.reason === 'retry') &&
+      (isStickyTurn || request.reason === 'retry') &&
       previousDecision &&
       !hasChangedPinOnContinuation
     ) {
@@ -865,7 +1129,10 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
           reasoning: isContinuation
             ? `Preserved ${previousDecision.targetLabel} for tool-result continuation ` +
               `to maintain prompt cache and thinking state. (Original: ${unwrapOriginalReasoning(previousDecision.reasoning)})`
-            : previousDecision.reasoning,
+            : isSteeringContinuation
+              ? `Preserved ${previousDecision.targetLabel} for mid-run steering ` +
+                `to maintain prompt cache and thinking state. (Original: ${unwrapOriginalReasoning(previousDecision.reasoning)})`
+              : previousDecision.reasoning,
         };
       }
     } else {
@@ -884,7 +1151,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
 
       // Classifier Override — skip when pinned, rule-matched, or budget exceeded.
       if (
-        !isContinuation &&
+        !isStickyTurn &&
         state.currentConfig.classifierModel &&
         !pinnedTier &&
         !decision.isRuleMatched &&
@@ -902,6 +1169,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
             signal: request.signal,
             sessionId,
             userMessage: turnUserMessage,
+            warmCacheTokens: warmCache?.prefixTokens,
             onUsage: (record) => {
               classifierUsageRecorded = true;
               if (actions.recordClassifierUsage) {
@@ -947,10 +1215,68 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       return candidate.ok && Boolean(candidate.model.input?.includes('image'));
     };
 
-    const preferredModelFor = (d: RoutingDecision) =>
-      previousDecision?.tier === d.tier
-        ? previousDecision.targetLabel
-        : d.targetLabel;
+    let cachedEstimatedMessagesTokens: number | undefined;
+    const getEstimatedMessagesTokens = () =>
+      (cachedEstimatedMessagesTokens ??= estimateMessagesTokens(
+        request.messages,
+      ));
+
+    const isWarmDowngradeEligible = (d: RoutingDecision): boolean =>
+      warmCache !== undefined &&
+      previousDecision !== undefined &&
+      !pinnedTier &&
+      !d.isRuleMatched &&
+      !d.isBudgetForced &&
+      !isBudgetExceededNow() &&
+      !hasExplicitLowHint(turnPromptLower) &&
+      TIER_RANK[d.tier] < TIER_RANK[previousDecision.tier] &&
+      getActiveCooldownRemainingMs(
+        state.modelCooldowns,
+        warmCache.modelRef,
+        now,
+      ) === 0 &&
+      (!imageAttached || Boolean(warmCache.model.input?.includes('image'))) &&
+      (warmCache.model.contextWindow === 0 ||
+        getEstimatedMessagesTokens() <= warmCache.model.contextWindow * 0.9);
+
+    const preferredModelFor = (d: RoutingDecision): string => {
+      if (!previousDecision) return d.targetLabel;
+      if (previousDecision.tier === d.tier) {
+        return previousDecision.targetLabel;
+      }
+      // Cross-tier fallback affinity: on an eligible warm-cache downgrade where
+      // the previous physical model is also listed in the newly routed tier,
+      // prefer it unless switching to the tier's primary is cheaper.
+      if (
+        warmCache &&
+        isWarmDowngradeEligible(d) &&
+        getTierModels(profile, d.tier).includes(warmCache.modelRef)
+      ) {
+        const primary = resolveCandidate(d.targetLabel);
+        if (!primary.ok) return warmCache.modelRef;
+        if (
+          primary.model.provider === warmCache.model.provider &&
+          primary.model.id === warmCache.model.id
+        ) {
+          return warmCache.modelRef;
+        }
+        if (
+          !hasModelPricing(warmCache.model) ||
+          !hasModelPricing(primary.model)
+        ) {
+          return warmCache.modelRef;
+        }
+        const costEval = evaluateWarmCacheSwitchCost(
+          warmCache,
+          primary.model,
+          newInputTokens,
+        );
+        if (costEval.stayCost <= costEval.switchCost) {
+          return warmCache.modelRef;
+        }
+      }
+      return d.targetLabel;
+    };
 
     if (
       imageAttached &&
@@ -988,8 +1314,55 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       }
     }
 
+    const buildCandidateModels = (d: RoutingDecision): string[] => {
+      let candidates = getTierModels(profile, d.tier, preferredModelFor(d));
+      if (imageAttached) {
+        const visionCandidates = candidates.filter(
+          checkAvailableModelSupportsImage,
+        );
+        if (visionCandidates.length > 0) {
+          candidates = visionCandidates;
+        }
+      }
+      return candidates;
+    };
+
+    // Cache-cost downgrade guard: avoid downgrading off a warm prompt cache when
+    // rebuilding the full prefix on the cheaper model costs more than a warm read.
+    if (warmCache && previousDecision && isWarmDowngradeEligible(decision)) {
+      const proposedCandidates = deprioritizeCooledDownModels(
+        buildCandidateModels(decision),
+      );
+      const { resolved: proposed } =
+        findFirstAvailableModel(proposedCandidates);
+      if (proposed) {
+        const costEval = evaluateWarmCacheSwitchCost(
+          warmCache,
+          proposed.model,
+          newInputTokens,
+        );
+        if (costEval.shouldStay) {
+          const cachedLabel =
+            warmCache.prefixTokens >= 1000
+              ? `${Math.round(warmCache.prefixTokens / 1000)}k`
+              : `${warmCache.prefixTokens}`;
+          decision = {
+            ...previousDecision,
+            isClassifier: undefined,
+            isRuleMatched: undefined,
+            isBudgetForced: undefined,
+            timestamp: now,
+            reasoning:
+              `Kept warm ${warmCache.modelRef} (${cachedLabel} cached; ` +
+              `est. stay $${costEval.stayCost.toFixed(4)} vs switch to ${proposed.modelRef} $${costEval.switchCost.toFixed(4)}). ` +
+              `(Original: ${unwrapOriginalReasoning(decision.reasoning)})`,
+          };
+        }
+      }
+    }
+
     const isFirstTurnForProfile =
-      !isContinuation &&
+      !isStickyTurn &&
       request.reason !== 'retry' &&
       !previousDecision &&
       !pinnedTier;
@@ -1001,19 +1374,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       };
     }
 
-    let modelsToTry = getTierModels(
-      profile,
-      decision.tier,
-      preferredModelFor(decision),
-    );
-    if (imageAttached) {
-      const visionCandidates = modelsToTry.filter(
-        checkAvailableModelSupportsImage,
-      );
-      if (visionCandidates.length > 0) {
-        modelsToTry = visionCandidates;
-      }
-    }
+    let modelsToTry = buildCandidateModels(decision);
 
     let isContextRecoveryRetry = false;
     if (request.reason === 'retry' && request.failed?.model) {
@@ -1024,7 +1385,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
           request.failed.message,
           request.failed.model.contextWindow,
         );
-      const estimatedTokens = estimateMessagesTokens(request.messages);
+      const estimatedTokens = getEstimatedMessagesTokens();
       const stillExceedsFailedWindow =
         request.failed.model.contextWindow > 0 &&
         estimatedTokens > request.failed.model.contextWindow * 0.9;
@@ -1061,7 +1422,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
 
     const preCooldownFirst = modelsToTry[0];
     const preCooldownRemainingMs =
-      !isContinuation && preCooldownFirst
+      !isStickyTurn && preCooldownFirst
         ? getActiveCooldownRemainingMs(
             state.modelCooldowns,
             preCooldownFirst,
@@ -1074,7 +1435,7 @@ export const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       !isContextRecoveryRetry
         ? `${request.failed.model.provider}/${request.failed.model.id}`
         : undefined;
-    if (!isContinuation) {
+    if (!isStickyTurn) {
       modelsToTry = deprioritizeCooledDownModels(modelsToTry);
       if (nonRecoveryFailedRef && modelsToTry.length > 1) {
         // Never let cooldown ordering move a just-failed model back ahead of untried fallbacks.

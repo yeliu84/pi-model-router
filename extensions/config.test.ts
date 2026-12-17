@@ -830,5 +830,23 @@ describe('config.ts', () => {
         [],
       );
     });
+
+    it('should default cacheAwareSwitching to true and preserve explicit false through merge and normalize', () => {
+      const defaulted = normalizeConfig({
+        profiles: { balanced: { medium: { model: 'openai/gpt-4o-mini' } } },
+      });
+      expect(defaulted.config.cacheAwareSwitching).toBe(true);
+
+      const disabled = normalizeConfig({
+        cacheAwareSwitching: false,
+        profiles: { balanced: { medium: { model: 'openai/gpt-4o-mini' } } },
+      });
+      expect(disabled.config.cacheAwareSwitching).toBe(false);
+
+      const merged = mergeConfig(defaulted.config, {
+        cacheAwareSwitching: false,
+      });
+      expect(merged.cacheAwareSwitching).toBe(false);
+    });
   });
 });

@@ -240,6 +240,7 @@ describe('commands.ts', () => {
       expect(message).toContain('Model Router Status:');
       expect(message).toContain('Selected profile: balanced');
       expect(message).toContain('Auto-pin first turn: on');
+      expect(message).toContain('Cache-aware switching: on');
       expect(message).toContain('$10.00');
       expect(message).toContain('Model cooldowns: openai/gpt-6.2-sol');
       expect(message).toContain('⚠️ Configuration Warnings:');

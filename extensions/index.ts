@@ -20,18 +20,22 @@ import {
   resolveProfileName,
   applyThinkingOverride,
   isObjectRecord,
+  isRouterTier,
 } from './config';
 import { MAX_DEBUG_HISTORY } from './constants';
 import {
   isRouterPersistedState,
+  isRoutingDecision,
   buildPersistedState,
   cloneThinkingByProfile,
+  sanitizePinByProfile,
   serializePersistedStateSnapshot,
 } from './state';
 import { updateStatus, formatDecision, notifyUnsupportedThinking } from './ui';
 import { registerCommands } from './commands';
 import {
   registerRouterProvider,
+  unregisterRouterProvider,
   markMessageCostCounted,
   extractUncountedMessageCost,
   extractTrailingBranchUsageCost,
@@ -39,6 +43,9 @@ import {
   applyProviderResponseCooldown,
   rewriteRoutedModelSection,
 } from './provider';
+
+const formatModelId = (model: { provider: string; id: string }): string =>
+  `${model.provider}/${model.id}`;
 
 const routerExtension = <
   TCtx extends RouterExtensionContext = ExtensionContext,
@@ -215,7 +222,10 @@ const routerExtension = <
         state.currentConfig,
         state.modelCooldowns,
       ),
-    reloadConfig: (ctx?: TCtx, options?: { preserveDebug?: boolean }) => {
+    reloadConfig: (
+      ctx?: TCtx,
+      options?: { preserveDebug?: boolean; updateUI?: boolean },
+    ) => {
       const loaded = loadRouterConfig(state.currentCwd);
       state.currentConfig = loaded.config;
       state.lastConfigWarnings = loaded.warnings;
@@ -228,7 +238,9 @@ const routerExtension = <
       );
       actions.registerRouterProvider();
       if (ctx) {
-        actions.updateStatus(ctx);
+        if (options?.updateUI !== false) {
+          actions.updateStatus(ctx);
+        }
         if (state.lastConfigWarnings.length > 0) {
           ctx.ui.notify(
             `Router Configuration Warnings:\n${state.lastConfigWarnings.join('\n')}`,
@@ -237,12 +249,16 @@ const routerExtension = <
         }
       }
     },
-    ensureValidActiveRouterProfile: async (ctx: TCtx) => {
+    ensureValidActiveRouterProfile: (ctx: TCtx) => {
       if (ctx.model?.provider !== 'router') {
         return;
       }
-      if (state.currentConfig.profiles[ctx.model.id]) {
-        state.selectedProfile = ctx.model.id;
+      const validProfile = resolveProfileName(
+        state.currentConfig,
+        ctx.model.id,
+      );
+      if (validProfile) {
+        state.selectedProfile = validProfile;
         state.routerEnabled = true;
         return;
       }
@@ -260,7 +276,7 @@ const routerExtension = <
       ctx: TCtx,
       strict = true,
     ) => {
-      if (!state.currentConfig.profiles[profileName]) {
+      if (!resolveProfileName(state.currentConfig, profileName)) {
         if (strict) {
           ctx.ui.notify(`Unknown router profile: ${profileName}`, 'error');
         }
@@ -282,7 +298,7 @@ const routerExtension = <
         return false;
       }
       if (previousModel && previousModel.provider !== 'router') {
-        state.lastNonRouterModel = `${previousModel.provider}/${previousModel.id}`;
+        state.lastNonRouterModel = formatModelId(previousModel);
       }
       // Drain trailing branch usage under the previous enabled state so non-router
       // entries never leak into router spend when enabling the router.
@@ -300,20 +316,17 @@ const routerExtension = <
 
   actions.reloadConfig();
 
-  const restoreStateFromSession = async (
-    ctx: TCtx,
-    freshSummaryEntry?: unknown,
-  ) => {
+  const restoreStateFromSession = (ctx: TCtx, freshSummaryEntry?: unknown) => {
     state.lastExtensionContext = ctx;
     state.currentModelRegistry = ctx.modelRegistry;
     state.currentCwd = ctx.cwd;
-    actions.reloadConfig(ctx);
+    actions.reloadConfig(ctx, { updateUI: false });
 
     const activeModelIsRouter = ctx.model?.provider === 'router';
-    state.routerEnabled = activeModelIsRouter;
-    state.selectedProfile = activeModelIsRouter
-      ? resolveProfileName(state.currentConfig, ctx.model?.id)
-      : undefined;
+    state.routerEnabled = false;
+    state.selectedProfile = undefined;
+    actions.ensureValidActiveRouterProfile(ctx);
+
     // Clear in-place to keep references intact
     for (const key of Object.keys(state.pinnedTierByProfile)) {
       delete state.pinnedTierByProfile[key];
@@ -325,12 +338,9 @@ const routerExtension = <
     state.debugHistory = [];
     state.accumulatedCost = 0;
     clearInFlightModel();
-    lastPersistedSnapshot = undefined;
     resetCountedMessageCosts();
     state.lastNonRouterModel =
-      ctx.model && ctx.model.provider !== 'router'
-        ? `${ctx.model.provider}/${ctx.model.id}`
-        : state.lastNonRouterModel;
+      ctx.model && !activeModelIsRouter ? formatModelId(ctx.model) : undefined;
     state.lastDecision = undefined;
 
     const entries: readonly CustomSessionEntry[] =
@@ -341,15 +351,20 @@ const routerExtension = <
         entry.customType === 'router-state' &&
         isRouterPersistedState(entry.data),
     );
-    const savedState =
+    const rawSavedState =
       lastRouterStateIndex >= 0
         ? entries[lastRouterStateIndex].data
         : undefined;
-    const savedEnabled = isRouterPersistedState(savedState)
-      ? savedState.enabled
-      : false;
+    const savedState = isRouterPersistedState(rawSavedState)
+      ? rawSavedState
+      : undefined;
+    const savedEnabled = savedState?.enabled ?? false;
+    lastPersistedSnapshot =
+      savedState && lastRouterStateIndex === entries.length - 1
+        ? serializePersistedStateSnapshot(savedState)
+        : undefined;
 
-    if (isRouterPersistedState(savedState)) {
+    if (savedState) {
       const savedProfile = resolveProfileName(
         state.currentConfig,
         savedState.selectedProfile,
@@ -358,7 +373,10 @@ const routerExtension = <
         state.selectedProfile = savedProfile;
       }
       if (savedState.pinByProfile) {
-        Object.assign(state.pinnedTierByProfile, savedState.pinByProfile);
+        Object.assign(
+          state.pinnedTierByProfile,
+          sanitizePinByProfile(savedState.pinByProfile),
+        );
       }
       if (savedState.thinkingByProfile) {
         Object.assign(
@@ -366,27 +384,42 @@ const routerExtension = <
           cloneThinkingByProfile(savedState.thinkingByProfile),
         );
       }
-      if (savedState.pinTier && savedProfile) {
+      if (isRouterTier(savedState.pinTier) && savedProfile) {
         state.pinnedTierByProfile[savedProfile] = savedState.pinTier;
       }
-      state.debugEnabled = savedState.debugEnabled ?? state.debugEnabled;
-      state.widgetEnabled = savedState.widgetEnabled ?? state.widgetEnabled;
-      state.debugHistory = savedState.debugHistory
-        ? [...savedState.debugHistory].slice(-MAX_DEBUG_HISTORY)
-        : [];
-      if (activeModelIsRouter || !ctx.model) {
-        state.lastNonRouterModel =
-          savedState.lastNonRouterModel ?? state.lastNonRouterModel;
+      if (typeof savedState.debugEnabled === 'boolean') {
+        state.debugEnabled = savedState.debugEnabled;
       }
-      state.accumulatedCost = savedState.accumulatedCost ?? 0;
-      state.lastDecision = savedState.lastDecision;
+      if (typeof savedState.widgetEnabled === 'boolean') {
+        state.widgetEnabled = savedState.widgetEnabled;
+      }
+      state.debugHistory = Array.isArray(savedState.debugHistory)
+        ? savedState.debugHistory
+            .filter(isRoutingDecision)
+            .slice(-MAX_DEBUG_HISTORY)
+        : [];
+      if (
+        (activeModelIsRouter || !ctx.model) &&
+        typeof savedState.lastNonRouterModel === 'string'
+      ) {
+        state.lastNonRouterModel = savedState.lastNonRouterModel;
+      }
+      state.accumulatedCost =
+        typeof savedState.accumulatedCost === 'number' &&
+        Number.isFinite(savedState.accumulatedCost) &&
+        savedState.accumulatedCost >= 0
+          ? savedState.accumulatedCost
+          : 0;
+      state.lastDecision = isRoutingDecision(savedState.lastDecision)
+        ? savedState.lastDecision
+        : undefined;
     }
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       if (freshSummaryEntry !== undefined && entry === freshSummaryEntry) {
         const cost = extractUncountedMessageCost(entry);
-        if (activeModelIsRouter) {
+        if (state.routerEnabled) {
           state.accumulatedCost += cost;
         }
       } else if (lastRouterStateIndex >= 0 && i > lastRouterStateIndex) {
@@ -398,8 +431,6 @@ const routerExtension = <
         markMessageCostCounted(entry);
       }
     }
-
-    await actions.ensureValidActiveRouterProfile(ctx);
 
     if (state.routerEnabled && state.selectedProfile) {
       // Sync pi's thinking level display with the active profile's last decision / override
@@ -423,9 +454,9 @@ const routerExtension = <
 
   registerCommands(pi, state, actions);
 
-  pi.on('session_start', async (_event, ctx) => {
+  pi.on('session_start', (_event, ctx) => {
     isInitialized = false;
-    await restoreStateFromSession(ctx);
+    restoreStateFromSession(ctx);
     isInitialized = true;
     if (state.debugEnabled) {
       ctx.ui.notify(
@@ -435,9 +466,15 @@ const routerExtension = <
     }
   });
 
-  pi.on('session_tree', async (event, ctx) => {
+  pi.on('session_shutdown', (event) => {
+    if (isObjectRecord(event) && event.reason === 'reload') {
+      unregisterRouterProvider(pi, state);
+    }
+  });
+
+  pi.on('session_tree', (event, ctx) => {
     const summaryEntry = isObjectRecord(event) ? event.summaryEntry : undefined;
-    await restoreStateFromSession(ctx, summaryEntry);
+    restoreStateFromSession(ctx, summaryEntry);
   });
 
   // Eagerly initialize the model registry from any event that provides
@@ -452,11 +489,17 @@ const routerExtension = <
       state.currentModelRegistry = ctx.modelRegistry;
       state.lastExtensionContext = ctx;
       state.currentCwd = ctx.cwd;
-      actions.reloadConfig(ctx);
+      actions.reloadConfig(ctx, { updateUI: false });
+      if (ctx.model?.provider === 'router') {
+        actions.ensureValidActiveRouterProfile(ctx);
+      } else if (ctx.model) {
+        state.lastNonRouterModel = formatModelId(ctx.model);
+      }
+      actions.updateStatus(ctx);
     }
   };
 
-  const handleUsageEvent = async (event: unknown, ctx: TCtx) => {
+  const handleUsageEvent = (event: unknown, ctx: TCtx) => {
     ensureInitializedFromContext(ctx);
     recordUsageCost(event);
     syncTrailingBranchUsage(ctx);
@@ -468,11 +511,11 @@ const routerExtension = <
 
   pi.on('agent_end', clearInFlightModel);
 
-  pi.on('turn_start', async (_event, ctx) => {
+  pi.on('turn_start', (_event, ctx) => {
     ensureInitializedFromContext(ctx);
     state.inFlightModelRef =
       ctx.model && ctx.model.provider !== 'router'
-        ? `${ctx.model.provider}/${ctx.model.id}`
+        ? formatModelId(ctx.model)
         : undefined;
     state.inFlightModel = undefined;
     syncTrailingBranchUsage(ctx);
@@ -490,7 +533,7 @@ const routerExtension = <
     return messages ? { messages } : undefined;
   });
 
-  pi.on('model_select', async (event, ctx) => {
+  pi.on('model_select', (event, ctx) => {
     ensureInitializedFromContext(ctx);
     if (!isInitialized || isInternalModelSwitch) return;
     clearInFlightModel();
@@ -502,25 +545,26 @@ const routerExtension = <
       );
       if (!profileName) {
         ctx.ui.notify(`Unknown router profile: ${event.model.id}`, 'error');
-        return;
+        state.routerEnabled = false;
+        state.selectedProfile = undefined;
+      } else {
+        // Pi emits thinking_level_select right before model_select on model switches;
+        // suppress any delayed echo on this tick so switching profiles doesn't overwrite overrides.
+        internalThinkingChangeDepth++;
+        scheduleThinkingEchoRelease();
+        state.routerEnabled = true;
+        state.selectedProfile = profileName;
+        actions.registerRouterProvider();
       }
-
-      // Pi emits thinking_level_select right before model_select on model switches;
-      // suppress any delayed echo on this tick so switching profiles doesn't overwrite overrides.
-      internalThinkingChangeDepth++;
-      scheduleThinkingEchoRelease();
-      state.routerEnabled = true;
-      state.selectedProfile = profileName;
-      actions.registerRouterProvider();
     } else {
       state.routerEnabled = false;
-      state.lastNonRouterModel = `${event.model.provider}/${event.model.id}`;
+      state.lastNonRouterModel = formatModelId(event.model);
     }
     persistState();
     actions.updateStatus(ctx);
   });
 
-  pi.on('turn_end', async (event, ctx) => {
+  pi.on('turn_end', (event, ctx) => {
     clearInFlightModel();
     if (
       isObjectRecord(event) &&
@@ -534,7 +578,7 @@ const routerExtension = <
       const succeededRef = `${event.message.provider}/${event.message.model}`;
       state.modelCooldowns.delete(succeededRef);
     }
-    await handleUsageEvent(event, ctx);
+    handleUsageEvent(event, ctx);
   });
 
   pi.on('after_provider_response', (event, ctx) => {

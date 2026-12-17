@@ -830,5 +830,24 @@ describe('config.ts', () => {
         [],
       );
     });
+
+    it('should reject Object.prototype keys in resolveModelRef, resolveProfileName, and config normalization', () => {
+      const models: Record<string, ModelDefinition> = {
+        fast: { model: 'openai/gpt-4o-mini' },
+      };
+      expect(resolveModelRef('toString', models)).toEqual({
+        canonicalRef: 'toString',
+      });
+
+      const raw = JSON.parse(
+        '{"models":{"__proto__":{"model":"openai/gpt-4o"},"fast":{"model":"openai/gpt-4o-mini"}},"profiles":{"__proto__":{"low":{"model":"openai/gpt-4o-mini"}},"balanced":{"low":{"model":"fast"}}}}',
+      ) as Record<string, unknown>;
+      const { config } = normalizeConfig(raw);
+      expect(Object.keys(config.profiles)).toEqual(['balanced']);
+      expect(Object.keys(config.models ?? {})).toEqual(['fast']);
+      expect(resolveProfileName(config, 'toString')).toBeUndefined();
+      expect(resolveProfileName(config, 'constructor')).toBeUndefined();
+      expect(resolveProfileName(config, '__proto__')).toBeUndefined();
+    });
   });
 });

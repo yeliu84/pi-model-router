@@ -20,39 +20,34 @@ import routerExtension from './index';
 const _extensionFactoryTypeCheck: ExtensionFactory = routerExtension;
 void _extensionFactoryTypeCheck;
 
+const DEFAULT_MOCK_PROFILES = () => ({
+  balanced: {
+    high: { model: 'openai/gpt-4o' },
+    medium: { model: 'openai/gpt-4o-mini' },
+  },
+});
+
 let mockClassifierModel: { model: string } | undefined;
-let mockExtraProfiles: Record<string, { medium: { model: string } }> = {};
+let mockProfiles: Record<
+  string,
+  {
+    high?: { model: string };
+    medium?: { model: string };
+    low?: { model: string };
+  }
+> = DEFAULT_MOCK_PROFILES();
 
 vi.mock('./config', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./config')>();
   return {
     ...actual,
-    loadRouterConfig: () => ({
-      config: {
+    loadRouterConfig: () =>
+      actual.normalizeConfig({
         ...(mockClassifierModel
           ? { classifierModel: mockClassifierModel }
           : {}),
-        profiles: {
-          balanced: {
-            high: { model: 'openai/gpt-4o' },
-            medium: { model: 'openai/gpt-4o-mini' },
-          },
-          ...mockExtraProfiles,
-        },
-      },
-      warnings: [],
-    }),
-    profileNames: () => ['balanced', ...Object.keys(mockExtraProfiles)].sort(),
-    resolveProfileName: (_config: unknown, name: unknown) =>
-      typeof name === 'string' &&
-      (name === 'balanced' || Object.hasOwn(mockExtraProfiles, name))
-        ? name
-        : undefined,
-    resolveContextWindow: () => 100000,
-    resolveMaxTokens: () => 4000,
-    resolveThinkingLevels: () => undefined,
-    collectProfileThinkingLevels: () => new Set<string>(),
-    getUnsupportedTiers: (): string[] => [],
+        profiles: mockProfiles,
+      }),
   };
 });
 
@@ -100,6 +95,7 @@ type FullRouterEvent = RouterModelSelectEvent &
   RouterThinkingLevelSelectEvent &
   RouterAfterProviderResponseEvent &
   ContextWithSystemEvent & {
+    reason?: string;
     message?: {
       role?: string;
       provider?: string;
@@ -131,14 +127,15 @@ const createMockPi = (eventListeners: Record<string, TriggerHandler[]>) => ({
   registerVirtualModel: vi.fn<
     RouterExtensionAPI<MockCtx>['registerVirtualModel']
   >(() => {}),
-  unregisterVirtualModel: vi.fn(() => {}),
-  registerProvider: vi.fn(() => {}),
+  unregisterVirtualModel: vi.fn<
+    NonNullable<RouterExtensionAPI<MockCtx>['unregisterVirtualModel']>
+  >(() => {}),
   registerCommand: vi.fn<RouterExtensionAPI<MockCtx>['registerCommand']>(
     () => {},
   ),
   setModel: vi.fn(async () => true),
   setThinkingLevel: vi.fn((_level: ThinkingLevel) => {}),
-  appendEntry: vi.fn(() => {}),
+  appendEntry: vi.fn<RouterExtensionAPI<MockCtx>['appendEntry']>(() => {}),
   appendUsage: vi.fn((_record: UsageRecord) => {}),
   on: vi.fn((event: string, handler: RegisteredHandler) => {
     (eventListeners[event] ??= []).push((partialEvent, ctx) =>
@@ -176,7 +173,7 @@ describe('index.ts (orchestrator)', () => {
 
   beforeEach(() => {
     mockClassifierModel = undefined;
-    mockExtraProfiles = {};
+    mockProfiles = DEFAULT_MOCK_PROFILES();
     eventListeners = {};
     mockPi = createMockPi(eventListeners);
   });
@@ -461,7 +458,10 @@ describe('index.ts (orchestrator)', () => {
 
       // 4. Explicit switch to a different router profile on resume keeps active ctx.model profile
       //    and migrates legacy pinTier onto the saved profile rather than the new one
-      mockExtraProfiles = { fast: { medium: { model: 'openai/gpt-4o-mini' } } };
+      mockProfiles = {
+        ...DEFAULT_MOCK_PROFILES(),
+        fast: { medium: { model: 'openai/gpt-4o-mini' } },
+      };
       const switchedProfileCtx = buildMockCtx();
       switchedProfileCtx.model = { provider: 'router', id: 'fast' };
       switchedProfileCtx.sessionManager.getBranch = () => [
@@ -486,10 +486,27 @@ describe('index.ts (orchestrator)', () => {
           enabled: true,
           selectedProfile: 'fast',
           pinByProfile: { balanced: 'low' },
+          lastNonRouterModel: undefined,
         }),
       );
 
-      // 5. Active router model whose profile was removed from config warns and disables router
+      // 5. Resuming or /tree-navigating when tail router-state is already up-to-date skips duplicate appendEntry
+      const persistedTail = JSON.parse(
+        JSON.stringify(mockPi.appendEntry.mock.lastCall![1]),
+      ) as unknown;
+      switchedProfileCtx.sessionManager.getBranch = () => [
+        {
+          type: 'custom',
+          customType: 'router-state',
+          data: persistedTail,
+        },
+      ];
+      mockPi.appendEntry.mockClear();
+      await emit('session_start', switchedProfileCtx);
+      await emit('session_tree', switchedProfileCtx);
+      expect(mockPi.appendEntry).not.toHaveBeenCalled();
+
+      // 6. Active router model whose profile was removed from config warns and disables router
       const removedProfileCtx = buildMockCtx();
       removedProfileCtx.model = { provider: 'router', id: 'removed' };
       await emit('session_start', removedProfileCtx);
@@ -500,7 +517,43 @@ describe('index.ts (orchestrator)', () => {
       );
       expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
         'router-state',
-        expect.objectContaining({ enabled: false, selectedProfile: '' }),
+        expect.objectContaining({
+          enabled: false,
+          selectedProfile: '',
+          lastNonRouterModel: undefined,
+        }),
+      );
+
+      // 7. Malformed / imported router-state values are sanitized instead of poisoning cost or pins
+      const malformedCtx = buildMockCtx();
+      malformedCtx.sessionManager.getBranch = () => [
+        {
+          type: 'custom',
+          customType: 'router-state',
+          data: {
+            enabled: true,
+            selectedProfile: 'balanced',
+            pinByProfile: { balanced: 'toString' },
+            thinkingByProfile: { balanced: 'corrupt' },
+            accumulatedCost: -50,
+            lastDecision: { tier: 'toString' },
+            debugHistory: [{ tier: 'bad' }],
+            timestamp: Date.now(),
+          },
+        },
+      ];
+      await emit('session_start', malformedCtx);
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
+        'router-state',
+        expect.objectContaining({
+          enabled: true,
+          selectedProfile: 'balanced',
+          pinByProfile: {},
+          thinkingByProfile: {},
+          accumulatedCost: 0,
+          lastDecision: undefined,
+          debugHistory: [],
+        }),
       );
     });
 
@@ -1301,6 +1354,91 @@ describe('index.ts (orchestrator)', () => {
           id: 'balanced',
           input: ['text'],
         }),
+      );
+    });
+
+    it('should sync UI/state on /router reload profile removal/re-addition, clear state on unknown model_select, and unregister virtual models on reload shutdown', async () => {
+      routerExtension(mockPi);
+      const mockCtx = buildMockCtx();
+      await emit('session_start', mockCtx);
+
+      const registeredRouterCmd = mockPi.registerCommand.mock.calls.find(
+        ([name]) => name === 'router',
+      )![1];
+      await registeredRouterCmd.handler('widget on', mockCtx);
+
+      // 1. Active profile removed from config on /router reload -> warns, disables widget/status, persists state
+      mockProfiles = {
+        fast: { medium: { model: 'openai/gpt-4o-mini' } },
+      };
+      await registeredRouterCmd.handler('reload', mockCtx);
+      expect(mockCtx.ui.notify).toHaveBeenCalledWith(
+        'Router profile "balanced" is no longer configured.',
+        'warning',
+      );
+      expect(mockCtx.ui.setStatus).toHaveBeenLastCalledWith(
+        'router',
+        undefined,
+      );
+      expect(mockCtx.ui.setWidget.mock.lastCall?.[1]).toContain(
+        'Router: disabled',
+      );
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
+        'router-state',
+        expect.objectContaining({ enabled: false, selectedProfile: '' }),
+      );
+
+      // 2. Active profile re-added on /router reload -> restores active status, widget, and persisted state
+      mockProfiles = {
+        ...DEFAULT_MOCK_PROFILES(),
+        fast: { medium: { model: 'openai/gpt-4o-mini' } },
+      };
+      await registeredRouterCmd.handler('reload', mockCtx);
+      expect(mockCtx.ui.setStatus).toHaveBeenLastCalledWith(
+        'router',
+        '🚥 router:balanced -> waiting',
+      );
+      expect(mockCtx.ui.setWidget.mock.lastCall?.[1]).toContain(
+        'Router: enabled',
+      );
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
+        'router-state',
+        expect.objectContaining({
+          enabled: true,
+          selectedProfile: 'balanced',
+        }),
+      );
+
+      // 3. model_select onto an unconfigured router/* profile disables router and clears status
+      await emit('model_select', mockCtx, {
+        model: { provider: 'router', id: 'ghost' },
+      });
+      expect(mockCtx.ui.notify).toHaveBeenCalledWith(
+        'Unknown router profile: ghost',
+        'error',
+      );
+      expect(mockCtx.ui.setStatus).toHaveBeenLastCalledWith(
+        'router',
+        undefined,
+      );
+      expect(mockPi.appendEntry).toHaveBeenLastCalledWith(
+        'router-state',
+        expect.objectContaining({ enabled: false, selectedProfile: '' }),
+      );
+
+      // 4. session_shutdown only unregisters virtual models when reason === 'reload'
+      mockPi.unregisterVirtualModel.mockClear();
+      await emit('session_shutdown', mockCtx, { reason: 'quit' });
+      expect(mockPi.unregisterVirtualModel).not.toHaveBeenCalled();
+
+      await emit('session_shutdown', mockCtx, { reason: 'reload' });
+      expect(mockPi.unregisterVirtualModel).toHaveBeenCalledWith(
+        'router',
+        'balanced',
+      );
+      expect(mockPi.unregisterVirtualModel).toHaveBeenCalledWith(
+        'router',
+        'fast',
       );
     });
   });

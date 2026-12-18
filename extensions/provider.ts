@@ -353,6 +353,81 @@ const usesExplicitCacheWrite = (model: Model<Api>): boolean => {
   return false;
 };
 
+/**
+ * Whether `model` encodes mid-conversation thinking-level changes in-band
+ * (`configuration_update` items on OpenAI Responses / Codex, or effort-marker
+ * system messages on Anthropic) so lowering thinking effort preserves the
+ * provider's cached prompt prefix.
+ */
+export const supportsCacheSafeEffortChange = (
+  model: Model<Api>,
+  registry?: Pick<RouterModelRegistry, 'isUsingOAuth'>,
+): boolean => {
+  const rawCompat: unknown = model.compat;
+  if (
+    !model.reasoning ||
+    !isObjectRecord(rawCompat) ||
+    rawCompat.supportsMidConvoEffort !== true
+  ) {
+    return false;
+  }
+  if (
+    model.api === 'anthropic-messages' ||
+    model.api === 'openai-codex-responses'
+  ) {
+    return true;
+  }
+  if (model.api === 'openai-responses') {
+    return !(model.provider === 'openai' && registry?.isUsingOAuth?.(model));
+  }
+  return false;
+};
+
+const resolveWarmCacheThinking = (
+  warmModel: Model<Api>,
+  keptTier: RouterTier,
+  basePreviousThinking: ThinkingLevel,
+  lastExecutedThinking: ThinkingLevel,
+  desiredThinking: ThinkingLevel,
+  profile: RouterConfig['profiles'][string],
+  registry: RouterModelRegistry,
+): ThinkingLevel => {
+  if (!supportsCacheSafeEffortChange(warmModel, registry)) {
+    return basePreviousThinking;
+  }
+  if (
+    warmModel.api === 'anthropic-messages' &&
+    lastExecutedThinking === 'off'
+  ) {
+    return 'off';
+  }
+  const rawCandidate: ThinkingLevel =
+    warmModel.api === 'anthropic-messages' && desiredThinking === 'off'
+      ? 'low'
+      : desiredThinking;
+  const supported = resolveThinkingLevels(
+    keptTier,
+    profile,
+    registry,
+    warmModel,
+  );
+  const allowOff = warmModel.thinkingLevelMap?.off !== null;
+  const clampedCandidate = clampThinkingLevel(
+    rawCandidate,
+    supported,
+    allowOff,
+  );
+  const clampedBase = clampThinkingLevel(
+    basePreviousThinking,
+    supported,
+    allowOff,
+  );
+  return THINKING_LEVELS.indexOf(clampedCandidate) <
+    THINKING_LEVELS.indexOf(clampedBase)
+    ? clampedCandidate
+    : basePreviousThinking;
+};
+
 const inspectPostAssistantBranchState = (
   messages: readonly Message[],
   lastAssistantIdx: number,
@@ -1251,6 +1326,36 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
         !decision.isRuleMatched &&
         !isBudgetExceeded
       ) {
+        const tierTransitionLosesWarmCache = (
+          targetTier: RouterTier,
+        ): boolean => {
+          const tierCfg = profile[targetTier];
+          if (!tierCfg || !warmCache || !previousDecision) return false;
+          if (tierCfg.model !== warmCache.modelRef) return true;
+          const nextTierThinking =
+            actions.getThinkingOverride(profileName, targetTier) ??
+            tierCfg.thinking ??
+            targetTier;
+          if (nextTierThinking === previousDecision.thinking) return false;
+          if (!supportsCacheSafeEffortChange(warmCache.model, registry)) {
+            return true;
+          }
+          return (
+            warmCache.model.api === 'anthropic-messages' &&
+            warmCache.model.thinkingLevelMap?.off !== null &&
+            (previousDecision.thinking === 'off') !==
+              (nextTierThinking === 'off')
+          );
+        };
+        const downgradeRisksCacheLoss =
+          warmCache !== undefined &&
+          previousDecision !== undefined &&
+          ROUTER_TIERS.some(
+            (t) =>
+              Boolean(profile[t]) &&
+              TIER_RANK[t] < TIER_RANK[previousDecision.tier] &&
+              tierTransitionLosesWarmCache(t),
+          );
         const classifierResult = await runClassifier(
           state.currentConfig.classifierModel.model,
           registry,
@@ -1262,7 +1367,9 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
             signal: request.signal,
             sessionId,
             userMessage: turnUserMessage,
-            warmCacheTokens: warmCache?.prefixTokens,
+            warmCacheTokens: downgradeRisksCacheLoss
+              ? warmCache?.prefixTokens
+              : undefined,
             onUsage: (record) => {
               if (actions.recordClassifierUsage) {
                 actions.recordClassifierUsage(record);
@@ -1453,16 +1560,39 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
               : `${warmCache.prefixTokens}`;
           const basePreviousThinking =
             profile[previousDecision.tier]?.thinking ?? previousDecision.tier;
+          const desiredDowngradeThinking =
+            actions.getThinkingOverride(profileName, decision.tier) ??
+            decision.thinking;
+          const explicitKeptThinking = actions.getThinkingOverride(
+            profileName,
+            previousDecision.tier,
+          );
+          const nextThinking =
+            explicitKeptThinking ??
+            resolveWarmCacheThinking(
+              warmCache.model,
+              previousDecision.tier,
+              basePreviousThinking,
+              previousDecision.thinking,
+              desiredDowngradeThinking,
+              profile,
+              registry,
+            );
+          const dialedThinkingNote =
+            explicitKeptThinking === undefined &&
+            nextThinking !== basePreviousThinking
+              ? `; dialed thinking to ${nextThinking}`
+              : '';
           decision = {
             ...previousDecision,
-            thinking: basePreviousThinking,
+            thinking: nextThinking,
             isClassifier: undefined,
             isRuleMatched: undefined,
             isBudgetForced: undefined,
             timestamp: now,
             reasoning:
               `Kept warm ${warmCache.modelRef} (${cachedLabel} cached; ` +
-              `est. stay $${costEval.stayCost.toFixed(4)} vs switch to ${proposed.modelRef} $${costEval.switchCost.toFixed(4)}). ` +
+              `est. stay $${costEval.stayCost.toFixed(4)} vs switch to ${proposed.modelRef} $${costEval.switchCost.toFixed(4)}${dialedThinkingNote}). ` +
               `(Original: ${unwrapOriginalReasoning(decision.reasoning)})`,
           };
         }

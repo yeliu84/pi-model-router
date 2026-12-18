@@ -51,6 +51,7 @@ export type RouterModelRegistry = Pick<
     Pick<
       ExtensionContext['modelRegistry'],
       | 'hasConfiguredAuth'
+      | 'isUsingOAuth'
       | 'findOfType'
       | 'getAvailableOfType'
       | 'classify'

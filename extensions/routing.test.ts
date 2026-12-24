@@ -3,6 +3,9 @@ import {
   extractTextFromContent,
   getLastUserText,
   getRecentConversationText,
+  formatClassifierHistory,
+  hasUnresolvedPriorToolError,
+  hasUserFailureFeedback,
   countWords,
   hasImageAttachment,
   extractLastUserImages,
@@ -630,6 +633,7 @@ describe('routing.ts', () => {
         expect.objectContaining({
           reasoning: 'high',
           disableContinuation: true,
+          cacheRetention: 'none',
         }),
       );
 
@@ -1592,6 +1596,383 @@ describe('routing.ts', () => {
         { warmCacheTokens: 100_000 },
       );
       expect(upgradeRes?.tier).toBe('high');
+    });
+
+    it('should build compact, tail-preserving classifier history without duplicating the prompt or leaking thinking blocks', async () => {
+      const turn1User = createUserMsg('implement auth middleware');
+      const hugeThinkingAndWrite: AssistantMessage = {
+        ...createAssistantMsg(''),
+        content: [
+          {
+            type: 'thinking',
+            thinking: 'INTERNAL_SECRET_THOUGHT '.repeat(600),
+          },
+          { type: 'text', text: 'Reading and patching auth.ts.' },
+          {
+            type: 'toolCall',
+            id: 'call_1',
+            name: 'read',
+            arguments: { path: 'src/auth.ts' },
+          },
+          {
+            type: 'toolCall',
+            id: 'call_2',
+            name: 'write',
+            arguments: { path: 'src/auth.ts', content: 'X'.repeat(20_000) },
+          },
+        ],
+      };
+      const hugeReadResult = createToolResultMsg(
+        'call_1',
+        'read',
+        'FILE_BODY_LINE '.repeat(2_000),
+      );
+      const failedBashResult: ToolResultMessage = {
+        ...createToolResultMsg(
+          'call_3',
+          'bash',
+          'FAIL src/auth.test.ts > TypeError: verifyToken is not a function',
+        ),
+        isError: true,
+      };
+      const latestAssistant = createAssistantMsg(
+        'Tests failed on verifyToken. Want me to inspect exports?',
+      );
+      const currentUser = createUserMsg('yes please');
+      const trailingInjected = createUserMsg('[INJECTED REMINDER]');
+
+      // Single-message first turn produces empty history (no prompt duplication)
+      expect(formatClassifierHistory(createUserCtx('hello'))).toBe('');
+
+      const multiTurnCtx: Context = {
+        messages: [
+          { role: 'system', content: 'system prompt', timestamp: 1 },
+          turn1User,
+          hugeThinkingAndWrite,
+          hugeReadResult,
+          failedBashResult,
+          latestAssistant,
+          currentUser,
+          trailingInjected,
+        ],
+      };
+
+      const history = formatClassifierHistory(multiTurnCtx, currentUser);
+      expect(history).not.toContain('INTERNAL_SECRET_THOUGHT');
+      expect(history).not.toContain('yes please');
+      expect(history).not.toContain('[INJECTED REMINDER]');
+      expect(history).toContain('user: implement auth middleware');
+      expect(history).toContain(
+        'assistant [tools: read, write]: Reading and patching auth.ts.',
+      );
+      expect(history).toContain('tool read [ok]: FILE_BODY_LINE');
+      expect(history).toContain(
+        'tool bash [error]: FAIL src/auth.test.ts > TypeError: verifyToken is not a function',
+      );
+      // Tail-preserving: huge earlier read output never evicts the latest assistant message
+      expect(history).toContain(
+        'assistant: Tests failed on verifyToken. Want me to inspect exports?',
+      );
+      expect(history.length).toBeLessThan(2_500);
+
+      // UTF-16 surrogate-safe clipping: emoji sitting across snippet boundary never leaves lone surrogates
+      const emojiBoundary = `${'a'.repeat(318)}🚀 trailing text`;
+      const emojiHistory = formatClassifierHistory({
+        messages: [createUserMsg(emojiBoundary), createUserMsg('follow up')],
+      });
+      expect(emojiHistory.isWellFormed()).toBe(true);
+
+      // Verify runNativeClassifier omits recentConversation on turn 1
+      const nativeClassifier = createNativeClassifier();
+      const classifyFn = vi.fn().mockResolvedValue(createClassifyResult('low'));
+      await runNativeClassifier(
+        'typesafe/jev-latest',
+        {
+          ...mockRegistry,
+          findOfType: vi.fn().mockReturnValue(nativeClassifier),
+          classify: classifyFn,
+        },
+        createUserCtx('hello'),
+      );
+      expect(classifyFn.mock.calls[0][1].state).toEqual({ prompt: 'hello' });
+    });
+
+    it('should detect unresolved prior tool errors, avoid short 4-line false escalations, and escalate one tier on task failures', async () => {
+      const profile: RouterProfile = {
+        high: { model: 'openai/gpt-6.2-astra' },
+        medium: { model: 'openai/gpt-6.2-sol' },
+        low: { model: 'openai/gpt-6-luna' },
+      };
+
+      // 1. Short 4-line edit prompt stays medium instead of falsely escalating to high
+      const shortMultiLineEdit = decideRouting(
+        createUserCtx(
+          'Update the button styles:\n- color: blue\n- padding: 8px\n- border: none',
+        ),
+        'balanced',
+        profile,
+        undefined,
+      );
+      expect(shortMultiLineEdit.tier).toBe('medium');
+
+      // Substantial multi-line spec (>= 60 words) or planning keywords still route to high
+      const multiLinePlan = decideRouting(
+        createUserCtx(
+          'Design the rollout:\n1. Schema\n2. Backfill\n3. Cutover',
+        ),
+        'balanced',
+        profile,
+        undefined,
+      );
+      expect(multiLinePlan.tier).toBe('high');
+
+      const longMultiLineSpec = decideRouting(
+        createUserCtx(
+          Array.from(
+            { length: 6 },
+            (_, i) =>
+              `Section ${i + 1} describes eleven detailed requirements across multiple modules and services today.`,
+          ).join('\n'),
+        ),
+        'balanced',
+        profile,
+        undefined,
+      );
+      expect(longMultiLineSpec.tier).toBe('high');
+
+      // 2. Turn 1 bug description ("that's not working") does NOT trigger failure escalation,
+      //    and normal follow-up task descriptions ("not working", "try again on 503") never false-positive
+      expect(hasUserFailureFeedback("that's not working")).toBe(true);
+      expect(hasUserFailureFeedback("no, that didn't work")).toBe(true);
+      expect(hasUserFailureFeedback('please try again')).toBe(true);
+      expect(
+        decideRouting(
+          createUserCtx("that's not working, fix it"),
+          'balanced',
+          profile,
+          undefined,
+        ).tier,
+      ).toBe('medium');
+
+      expect(hasUserFailureFeedback('no, rename foo to bar')).toBe(false);
+      expect(hasUserFailureFeedback('actually, format it as json')).toBe(false);
+      expect(
+        hasUserFailureFeedback('add retry logic to try again on 503'),
+      ).toBe(false);
+      expect(
+        hasUserFailureFeedback('fix the mobile tooltip that is not working'),
+      ).toBe(false);
+      expect(
+        hasUserFailureFeedback("update the endpoint that doesn't work on ios"),
+      ).toBe(false);
+
+      // 3. Prior turn tool error detection: unresolved (even across !bash user entry) vs resolved vs stale
+      const u1 = createUserMsg('run tests');
+      const errTool: ToolResultMessage = {
+        ...createToolResultMsg('c1', 'bash', '1 failing test'),
+        isError: true,
+      };
+      const okTool = createToolResultMsg('c2', 'bash', 'all tests passed');
+      const a1 = createAssistantMsg('Tests failed.');
+      const bashBeforeU2 = createUserMsg('Ran `git status`');
+      const u2 = createUserMsg('fix it');
+
+      expect(
+        hasUnresolvedPriorToolError({ messages: [u1, errTool, a1, u2] }, u2),
+      ).toBe(true);
+      expect(
+        hasUnresolvedPriorToolError(
+          { messages: [u1, errTool, a1, bashBeforeU2, u2] },
+          u2,
+        ),
+      ).toBe(true);
+      // Resolved within same prior turn (subsequent okTool) -> false
+      expect(
+        hasUnresolvedPriorToolError(
+          { messages: [u1, errTool, okTool, a1, u2] },
+          u2,
+        ),
+      ).toBe(false);
+      // Stale error from 2 turns ago after a clean turn -> false
+      const a2Clean = createAssistantMsg('Explained root cause.');
+      const u3 = createUserMsg('update docs');
+      expect(
+        hasUnresolvedPriorToolError(
+          { messages: [u1, errTool, a1, u2, a2Clean, u3] },
+          u3,
+        ),
+      ).toBe(false);
+
+      // 4. Heuristic escalation: low -> medium, medium -> high; respects budget cap and explicit low hints
+      const prevLow = buildRoutingDecision(
+        'balanced',
+        profile,
+        'low',
+        'lightweight',
+        'Prev low',
+      );
+      const prevMed = buildRoutingDecision(
+        'balanced',
+        profile,
+        'medium',
+        'implementation',
+        'Prev med',
+      );
+
+      const lowEscalated = decideRouting(
+        createUserCtx("that's wrong, try again"),
+        'balanced',
+        profile,
+        prevLow,
+      );
+      expect(lowEscalated.tier).toBe('medium');
+      expect(lowEscalated.reasoning).toContain('Escalated from low to medium');
+
+      const medEscalated = decideRouting(
+        { messages: [u1, errTool, a1, u2] },
+        'balanced',
+        profile,
+        prevMed,
+        undefined,
+        undefined,
+        0.5,
+        undefined,
+        false,
+        u2,
+      );
+      expect(medEscalated.tier).toBe('high');
+      expect(medEscalated.reasoning).toContain(
+        'Escalated from medium to high tier after unresolved tool error',
+      );
+
+      // Budget cap still downgrades escalated high -> medium
+      const budgetCapped = decideRouting(
+        { messages: [u1, errTool, a1, u2] },
+        'balanced',
+        profile,
+        prevMed,
+        undefined,
+        undefined,
+        0.5,
+        undefined,
+        true,
+        u2,
+      );
+      expect(budgetCapped.tier).toBe('medium');
+      expect(budgetCapped.isBudgetForced).toBe(true);
+
+      // Explicit low hint still wins
+      expect(
+        decideRouting(
+          createUserCtx('quick one line recap of why tests failed'),
+          'balanced',
+          profile,
+          prevMed,
+        ).tier,
+      ).toBe('low');
+
+      // 5. Native classifier passes priorTurnFailed and biases borderline retries upward instead of sticking to failing tier
+      const nativeClassifier = createNativeClassifier();
+      const classifyFn = vi.fn().mockResolvedValue(
+        createClassifyResult('medium', {
+          probabilities: { high: 0.43, medium: 0.49, low: 0.08 },
+          confidence: 0.3,
+        }),
+      );
+      const escalatedNative = await runNativeClassifier(
+        'typesafe/jev-latest',
+        {
+          ...mockRegistry,
+          findOfType: vi.fn().mockReturnValue(nativeClassifier),
+          classify: classifyFn,
+        },
+        { messages: [u1, errTool, a1, createUserMsg('still failing, fix it')] },
+        'implementation',
+        0.5,
+        { warmCacheTokens: 90_000 },
+      );
+      expect(classifyFn.mock.calls[0][1].state).toMatchObject({
+        currentPhase: 'implementation',
+        priorTurnFailed: true,
+      });
+      expect(escalatedNative?.tier).toBe('high');
+      expect(escalatedNative?.reasoning).toContain(
+        '[escalated from medium after prior failure]',
+      );
+
+      // Decisive low-tier topic change (conf=0.80 >= 0.45) is NOT overridden
+      classifyFn.mockResolvedValueOnce(
+        createClassifyResult('low', {
+          probabilities: { high: 0.05, medium: 0.1, low: 0.85 },
+          confidence: 0.8,
+        }),
+      );
+      const decisiveTopicSwitch = await runNativeClassifier(
+        'typesafe/jev-latest',
+        {
+          ...mockRegistry,
+          findOfType: vi.fn().mockReturnValue(nativeClassifier),
+          classify: classifyFn,
+        },
+        { messages: [u1, errTool, a1, createUserMsg('what is 2 + 2?')] },
+        'implementation',
+        0.5,
+      );
+      expect(decisiveTopicSwitch?.tier).toBe('low');
+
+      // Escalation from lightweight (low -> medium target) must NEVER pull a borderline 'high' choice DOWN to 'medium',
+      // and summary requests ("summarize why...") do NOT set priorTurnFailed
+      classifyFn.mockClear();
+      classifyFn.mockResolvedValueOnce(
+        createClassifyResult('high', {
+          probabilities: { high: 0.48, medium: 0.42, low: 0.1 },
+          confidence: 0.22,
+        }),
+      );
+      const noFalseDowngrade = await runNativeClassifier(
+        'typesafe/jev-latest',
+        {
+          ...mockRegistry,
+          findOfType: vi.fn().mockReturnValue(nativeClassifier),
+          classify: classifyFn,
+        },
+        {
+          messages: [
+            u1,
+            errTool,
+            a1,
+            createUserMsg('still broken, redesign the architecture'),
+          ],
+        },
+        'lightweight',
+        0.5,
+      );
+      expect(noFalseDowngrade?.tier).toBe('high');
+      expect(noFalseDowngrade?.reasoning).not.toContain('escalated from');
+
+      classifyFn.mockClear();
+      classifyFn.mockResolvedValueOnce(createClassifyResult('low'));
+      await runNativeClassifier(
+        'typesafe/jev-latest',
+        {
+          ...mockRegistry,
+          findOfType: vi.fn().mockReturnValue(nativeClassifier),
+          classify: classifyFn,
+        },
+        {
+          messages: [
+            u1,
+            errTool,
+            a1,
+            createUserMsg('summarize why that failed'),
+          ],
+        },
+        'implementation',
+        0.5,
+      );
+      expect(classifyFn.mock.calls[0][1].state).not.toHaveProperty(
+        'priorTurnFailed',
+      );
     });
 
     it('should respect inputLimits.images.maxPerRequest and maxPerMessage in selectClassifierImages and auto selection', async () => {

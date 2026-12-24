@@ -11,6 +11,7 @@ import {
   isMidRunSteering,
   detectWarmCache,
   evaluateWarmCacheSwitchCost,
+  supportsCacheSafeEffortChange,
   type RouterProviderState,
   type RouterProviderActions,
 } from './provider';
@@ -22,6 +23,8 @@ import type {
   ClassifierModel,
   ClassifierResult,
   Model,
+  ModelType,
+  ModelTypeMap,
   SystemMessage,
   Usage,
   UserMessage,
@@ -2807,6 +2810,317 @@ describe('provider.ts (virtual models)', () => {
       expect(postReloadRoute.model.id).toBe('claude-sonnet-5-5');
       expect(mockState.lastDecision?.thinking).toBe('medium');
       mockState.activeRunTurns = undefined;
+    });
+
+    it('should dial thinking down cache-safely on warm holds when supportsMidConvoEffort is enabled and skip hysteresis on shared-model profiles', async () => {
+      const claudeMidEffort = createPricedModel(
+        'anthropic',
+        'claude-opus-5-5',
+        { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+        {
+          api: 'anthropic-messages',
+          promptCache: { short: 300, long: 3600 },
+          compat: {
+            forceAdaptiveThinking: true,
+            supportsMidConvoEffort: true,
+          },
+        },
+      );
+      const claudeLegacy = createPricedModel(
+        'anthropic',
+        'claude-opus-4-8',
+        { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+        {
+          api: 'anthropic-messages',
+          promptCache: { short: 300, long: 3600 },
+          compat: { forceAdaptiveThinking: true },
+        },
+      );
+      const gptMidEffort = createPricedModel(
+        'openai',
+        'gpt-6.2-astra',
+        { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 },
+        {
+          api: 'openai-responses',
+          compat: { supportsMidConvoEffort: true },
+        },
+      );
+      const claudeHaiku = createPricedModel(
+        'anthropic',
+        'claude-haiku-4-5',
+        { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 },
+        {
+          api: 'anthropic-messages',
+          promptCache: { short: 300, long: 3600 },
+        },
+      );
+
+      // 1. Unit checks for supportsCacheSafeEffortChange across APIs and ChatGPT OAuth
+      expect(supportsCacheSafeEffortChange(claudeMidEffort)).toBe(true);
+      expect(supportsCacheSafeEffortChange(claudeLegacy)).toBe(false);
+      expect(supportsCacheSafeEffortChange(gptMidEffort)).toBe(true);
+      expect(
+        supportsCacheSafeEffortChange(gptMidEffort, {
+          isUsingOAuth: () => true,
+        }),
+      ).toBe(false);
+
+      // 2. End-to-end warm-cache hold on Anthropic supportsMidConvoEffort:
+      //    low tier wants thinking 'off', which clamps to 'low' on anthropic-messages
+      //    so adaptive inline effort markers preserve the cached prefix!
+      const catalog: Record<string, Model<Api>> = {
+        'anthropic/claude-opus-5-5': claudeMidEffort,
+        'anthropic/claude-haiku-4-5': claudeHaiku,
+        'openai/gpt-6.2-astra': gptMidEffort,
+      };
+      let oauthActive = false;
+      const classifyFn = vi.fn();
+      const nativeJev: ClassifierModel<'typesafe-system-one'> = {
+        type: 'classifier',
+        id: 'jev-latest',
+        name: 'Jev',
+        api: 'typesafe-system-one',
+        provider: 'typesafe',
+        baseUrl: 'https://api.typesafe.ai',
+        input: ['text'],
+        contextWindow: 32_000,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      };
+      mockState.currentModelRegistry = {
+        find: (p, id) => catalog[`${p}/${id}`],
+        isUsingOAuth: () => oauthActive,
+        findOfType: <TType extends ModelType>(
+          type: TType,
+        ): ModelTypeMap[TType] | undefined =>
+          type === 'classifier'
+            ? (nativeJev as ModelTypeMap[TType])
+            : undefined,
+        classify: classifyFn,
+      };
+      mockState.lastExtensionContext = {
+        modelRegistry: mockState.currentModelRegistry,
+      };
+      mockState.currentConfig = normalizeConfig({
+        profiles: {
+          balanced: {
+            high: { model: 'anthropic/claude-opus-5-5', thinking: 'high' },
+            medium: { model: 'anthropic/claude-haiku-4-5', thinking: 'medium' },
+            low: { model: 'anthropic/claude-haiku-4-5', thinking: 'off' },
+          },
+        },
+      }).config;
+
+      const vm = registerBalancedVm();
+      const warmOpusReply = createRichAssistantMsg(
+        'anthropic',
+        'claude-opus-5-5',
+        { cacheRead: 100_000, output: 800 },
+        Date.now() - 20_000,
+      );
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'anthropic',
+        targetModelId: 'claude-opus-5-5',
+        targetLabel: 'anthropic/claude-opus-5-5',
+        reasoning: 'Initial planning',
+        thinking: 'high',
+        timestamp: Date.now() - 20_000,
+      };
+
+      const dialedRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the system'),
+            warmOpusReply,
+            createUserMsg('summarize what we decided'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(dialedRoute.model.id).toBe('claude-opus-5-5');
+      expect(dialedRoute.thinkingLevel).toBe('low');
+      expect(mockState.lastDecision?.thinking).toBe('low');
+      expect(mockState.lastDecision?.reasoning).toContain(
+        'dialed thinking to low',
+      );
+
+      // Next high-complexity turn restores 'high' thinking
+      const restoredHighRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the system'),
+            warmOpusReply,
+            createUserMsg('think hard about multi-region failover tradeoffs'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(restoredHighRoute.model.id).toBe('claude-opus-5-5');
+      expect(restoredHighRoute.thinkingLevel).toBe('high');
+
+      // 3. OpenAI Responses under ChatGPT OAuth does NOT dial thinking down on warm holds
+      mockState.currentConfig = normalizeConfig({
+        profiles: {
+          balanced: {
+            high: { model: 'openai/gpt-6.2-astra', thinking: 'high' },
+            medium: { model: 'anthropic/claude-haiku-4-5', thinking: 'medium' },
+            low: { model: 'anthropic/claude-haiku-4-5', thinking: 'low' },
+          },
+        },
+      }).config;
+      const warmAstraReply = createRichAssistantMsg(
+        'openai',
+        'gpt-6.2-astra',
+        { cacheRead: 100_000, output: 800 },
+        Date.now() - 20_000,
+      );
+      const astraPrev: RoutingDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'openai',
+        targetModelId: 'gpt-6.2-astra',
+        targetLabel: 'openai/gpt-6.2-astra',
+        reasoning: 'Initial planning',
+        thinking: 'high',
+        timestamp: Date.now() - 20_000,
+      };
+
+      oauthActive = false;
+      mockState.lastDecision = astraPrev;
+      const apiKeyAstraRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the system'),
+            warmAstraReply,
+            createUserMsg('summarize what we decided'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(apiKeyAstraRoute.model.id).toBe('gpt-6.2-astra');
+      expect(apiKeyAstraRoute.thinkingLevel).toBe('low');
+
+      oauthActive = true;
+      mockState.lastDecision = astraPrev;
+      const oauthAstraRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the system'),
+            warmAstraReply,
+            createUserMsg('summarize what we decided'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(oauthAstraRoute.model.id).toBe('gpt-6.2-astra');
+      expect(oauthAstraRoute.thinkingLevel).toBe('high');
+      oauthActive = false;
+
+      // 4. Single-model Auto-Effort profile (all tiers share claude-opus-5-5 with supportsMidConvoEffort):
+      //    downgrading tiers never loses the prompt cache, so warmCacheTokens hysteresis is skipped!
+      mockState.currentConfig = normalizeConfig({
+        classifierModel: 'typesafe/jev-latest',
+        profiles: {
+          balanced: {
+            high: { model: 'anthropic/claude-opus-5-5', thinking: 'xhigh' },
+            medium: { model: 'anthropic/claude-opus-5-5', thinking: 'medium' },
+            low: { model: 'anthropic/claude-opus-5-5', thinking: 'low' },
+          },
+        },
+      }).config;
+      classifyFn.mockResolvedValueOnce({
+        api: 'typesafe-system-one',
+        provider: 'typesafe',
+        model: 'jev-latest',
+        stopReason: 'stop',
+        timestamp: Date.now(),
+        answers: {
+          tier: {
+            type: 'choice',
+            choice: 'medium',
+            probabilities: { high: 0.38, medium: 0.52, low: 0.1 },
+            confidence: 0.45,
+          },
+        },
+      } satisfies ClassifierResult);
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'anthropic',
+        targetModelId: 'claude-opus-5-5',
+        targetLabel: 'anthropic/claude-opus-5-5',
+        reasoning: 'Initial planning',
+        thinking: 'xhigh',
+        timestamp: Date.now() - 20_000,
+      };
+      const sameModelRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the system'),
+            warmOpusReply,
+            createUserMsg('now implement step 1'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(sameModelRoute.model.id).toBe('claude-opus-5-5');
+      expect(mockState.lastDecision?.tier).toBe('medium');
+      expect(sameModelRoute.thinkingLevel).toBe('medium');
+
+      // When a lower tier on an Anthropic model that permits 'off' crosses high -> off,
+      // warmCacheTokens hysteresis IS preserved because disabling thinking changes top-level thinking.type
+      mockState.currentConfig = normalizeConfig({
+        classifierModel: 'typesafe/jev-latest',
+        profiles: {
+          balanced: {
+            high: { model: 'anthropic/claude-opus-5-5', thinking: 'xhigh' },
+            medium: { model: 'anthropic/claude-opus-5-5', thinking: 'medium' },
+            low: { model: 'anthropic/claude-opus-5-5', thinking: 'off' },
+          },
+        },
+      }).config;
+      classifyFn.mockResolvedValueOnce({
+        api: 'typesafe-system-one',
+        provider: 'typesafe',
+        model: 'jev-latest',
+        stopReason: 'stop',
+        timestamp: Date.now(),
+        answers: {
+          tier: {
+            type: 'choice',
+            choice: 'medium',
+            probabilities: { high: 0.38, medium: 0.52, low: 0.1 },
+            confidence: 0.45,
+          },
+        },
+      } satisfies ClassifierResult);
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'anthropic',
+        targetModelId: 'claude-opus-5-5',
+        targetLabel: 'anthropic/claude-opus-5-5',
+        reasoning: 'Initial planning',
+        thinking: 'xhigh',
+        timestamp: Date.now() - 20_000,
+      };
+      const crossingOffRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the system'),
+            warmOpusReply,
+            createUserMsg('now implement step 1'),
+          ],
+        }),
+        mockState.lastExtensionContext!,
+      );
+      expect(crossingOffRoute.model.id).toBe('claude-opus-5-5');
+      expect(mockState.lastDecision?.tier).toBe('high');
     });
 
     it('should preserve Claude 5.6 on Pi 1.11.0 schema_enforcement_failed strict-tool fallback retry, and rotate if a subsequent attempt still fails', async () => {

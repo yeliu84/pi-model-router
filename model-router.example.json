@@ -29,7 +29,7 @@
       "reasoning": false
     },
     "sonnet": {
-      "model": "anthropic/claude-sonnet-5-5",
+      "model": "anthropic/claude-sonnet-5-6",
       "contextWindow": 1000000
     }
   },
@@ -62,7 +62,7 @@
     },
     "deep": {
       "high": {
-        "model": "anthropic/claude-opus-5-5",
+        "model": "anthropic/claude-opus-5-6",
         "thinking": "max",
         "thinkingLevels": ["max", "xhigh", "high", "medium", "low"]
       },
@@ -71,7 +71,7 @@
     },
     "anthropic": {
       "high": {
-        "model": "anthropic/claude-opus-5-5",
+        "model": "anthropic/claude-opus-5-6",
         "thinking": "high"
       },
       "medium": {

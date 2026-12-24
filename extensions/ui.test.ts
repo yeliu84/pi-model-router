@@ -254,5 +254,96 @@ describe('ui.ts', () => {
         ),
       ).toBe(true);
     });
+
+    it('should render active route status when pinned to an unconfigured tier or budget-downgraded from high, while showing waiting before re-routing', () => {
+      const twoTierConfig: RouterConfig = {
+        maxSessionBudget: 1.0,
+        profiles: {
+          cheap: {
+            medium: { model: 'openai/gpt-6-luna', thinking: 'low' },
+            low: { model: 'google/gemini-flash-lite-latest', thinking: 'off' },
+          },
+          balanced: {
+            high: { model: 'anthropic/claude-opus-5-6', thinking: 'high' },
+            medium: {
+              model: 'anthropic/claude-sonnet-5-6',
+              thinking: 'medium',
+            },
+          },
+        },
+      };
+
+      // 1. Pinned to unconfigured 'high' on 2-tier 'cheap' resolves to 'medium' and displays routed target
+      const cheapCtx = buildMockCtx();
+      updateStatus(
+        cheapCtx,
+        true,
+        'cheap',
+        { cheap: 'high' },
+        {},
+        createDecision({
+          profile: 'cheap',
+          tier: 'medium',
+          targetProvider: 'openai',
+          targetModelId: 'gpt-6-luna',
+          targetLabel: 'openai/gpt-6-luna',
+          thinking: 'low',
+        }),
+        undefined,
+        0,
+        false,
+        twoTierConfig,
+      );
+      expect(cheapCtx.ui.setStatus).toHaveBeenLastCalledWith(
+        'router',
+        '🚥 router:cheap [pin:high] -> medium -> openai/gpt-6-luna (low)',
+      );
+
+      // 2. Pinned to 'high' on 3-tier 'balanced' before next turn runs (normal medium decision) shows waiting
+      const pendingPinCtx = buildMockCtx();
+      updateStatus(
+        pendingPinCtx,
+        true,
+        'balanced',
+        { balanced: 'high' },
+        {},
+        createDecision({ profile: 'balanced', tier: 'medium' }),
+        undefined,
+        0.2,
+        false,
+        twoTierConfig,
+      );
+      expect(pendingPinCtx.ui.setStatus).toHaveBeenLastCalledWith(
+        'router',
+        '🚥 router:balanced [pin:high] -> waiting',
+      );
+
+      // 3. Pinned to 'high' on 'balanced' after maxSessionBudget downgraded high -> medium displays routed target
+      const budgetForcedCtx = buildMockCtx();
+      updateStatus(
+        budgetForcedCtx,
+        true,
+        'balanced',
+        { balanced: 'high' },
+        {},
+        createDecision({
+          profile: 'balanced',
+          tier: 'medium',
+          targetProvider: 'anthropic',
+          targetModelId: 'claude-sonnet-5-6',
+          targetLabel: 'anthropic/claude-sonnet-5-6',
+          thinking: 'medium',
+          isBudgetForced: true,
+        }),
+        undefined,
+        1.25,
+        false,
+        twoTierConfig,
+      );
+      expect(budgetForcedCtx.ui.setStatus).toHaveBeenLastCalledWith(
+        'router',
+        '🚥 router:balanced [pin:high] -> medium -> anthropic/claude-sonnet-5-6 (medium)',
+      );
+    });
   });
 });

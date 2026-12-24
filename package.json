@@ -1,6 +1,6 @@
 {
   "name": "@yeliu84/pi-model-router",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "files": [
     "CHANGELOG.md",
@@ -53,8 +53,8 @@
     "@earendil-works/pi-tui": "*"
   },
   "devDependencies": {
-    "oxfmt": "^0.82.0",
-    "typescript": "^7.0.2",
+    "oxfmt": "^0.84.0",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   }
 }

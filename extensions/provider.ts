@@ -680,6 +680,18 @@ const preferCandidates = (
   return preferred.length > 0 ? [...preferred, ...rest] : candidates;
 };
 
+const isStrictToolsFallbackMessage = (message: unknown): boolean =>
+  isObjectRecord(message) &&
+  Array.isArray(message.diagnostics) &&
+  message.diagnostics.some(
+    (d) =>
+      isObjectRecord(d) &&
+      (d.type === 'anthropic_strict_tools_fallback' ||
+        d.type === 'bedrock_strict_tools_fallback') &&
+      isObjectRecord(d.details) &&
+      d.details.reason === 'schema_enforcement_failed',
+  );
+
 const unwrapOriginalReasoning = (reasoning: string): string => {
   const marker = ' (Original: ';
   const idx = reasoning.indexOf(marker);
@@ -1614,7 +1626,7 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
 
     let modelsToTry = buildCandidateModels(decision);
 
-    let isContextRecoveryRetry = false;
+    let selfHealingRetryKind: 'compaction' | 'strict-tools' | undefined;
     if (request.reason === 'retry' && request.failed?.model) {
       const failedRef = `${request.failed.model.provider}/${request.failed.model.id}`;
       const isContextRecovery =
@@ -1623,23 +1635,24 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
           request.failed.message,
           request.failed.model.contextWindow,
         );
+      const isStrictToolsRecovery = isStrictToolsFallbackMessage(
+        request.failed.message,
+      );
       const estimatedTokens = getEstimatedMessagesTokens();
       const stillExceedsFailedWindow =
         request.failed.model.contextWindow > 0 &&
         estimatedTokens > request.failed.model.contextWindow * 0.9;
 
-      if (isContextRecovery && !stillExceedsFailedWindow) {
-        // Pi already compacted the transcript to recover for failedRef; keep the active model
-        // instead of rotating onto a fallback.
-        isContextRecoveryRetry = true;
-        const failedIdx = modelsToTry.indexOf(failedRef);
-        if (failedIdx > 0) {
-          modelsToTry = [
-            failedRef,
-            ...modelsToTry.slice(0, failedIdx),
-            ...modelsToTry.slice(failedIdx + 1),
-          ];
-        }
+      if (
+        (isContextRecovery || isStrictToolsRecovery) &&
+        !stillExceedsFailedWindow
+      ) {
+        // Pi already remediated the failure for failedRef (compacted history or disabled
+        // preferred strict tools for the session); keep the active model instead of rotating.
+        selfHealingRetryKind = isStrictToolsRecovery
+          ? 'strict-tools'
+          : 'compaction';
+        modelsToTry = preferCandidates(modelsToTry, (ref) => ref === failedRef);
       } else {
         // Rotate candidates so models after the failed model are attempted first.
         const failedIdx = modelsToTry.indexOf(failedRef);
@@ -1670,7 +1683,7 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
     const nonRecoveryFailedRef =
       request.reason === 'retry' &&
       request.failed?.model &&
-      !isContextRecoveryRetry
+      !selfHealingRetryKind
         ? `${request.failed.model.provider}/${request.failed.model.id}`
         : undefined;
     if (!isStickyTurn) {
@@ -1697,19 +1710,23 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       resolved.modelRef !== profile[decision.tier]?.model;
 
     if (
-      isContextRecoveryRetry &&
+      selfHealingRetryKind &&
       request.failed &&
       resolved.modelRef ===
         `${request.failed.model.provider}/${request.failed.model.id}`
     ) {
       const baseReasoning = unwrapOriginalReasoning(decision.reasoning);
+      const retryDescription =
+        selfHealingRetryKind === 'strict-tools'
+          ? `Retrying ${resolved.modelRef} with non-strict tools after strict schema enforcement failure.`
+          : `Retrying ${resolved.modelRef} after context compaction recovery.`;
       decision = {
         ...decision,
         targetProvider: resolved.provider,
         targetModelId: resolved.modelId,
         targetLabel: resolved.modelRef,
         isFallback: isFallbackTarget ? true : undefined,
-        reasoning: `Retrying ${resolved.modelRef} after context compaction recovery. (Original: ${baseReasoning})`,
+        reasoning: `${retryDescription} (Original: ${baseReasoning})`,
       };
     } else if (resolved.modelRef !== decision.targetLabel) {
       const originalTarget = decision.targetLabel;

@@ -253,6 +253,18 @@ describe('state.ts', () => {
       expect(isRoutingDecision({ ...baseDecision, tier: 'toString' })).toBe(
         false,
       );
+      expect(isRoutingDecision({ ...baseDecision, profile: '__proto__' })).toBe(
+        false,
+      );
+      expect(isRoutingDecision({ ...baseDecision, profile: 'toString' })).toBe(
+        false,
+      );
+      expect(isRoutingDecision({ ...baseDecision, targetProvider: '  ' })).toBe(
+        false,
+      );
+      expect(isRoutingDecision({ ...baseDecision, targetModelId: '' })).toBe(
+        false,
+      );
       expect(
         isRouterPersistedState({
           enabled: true,

@@ -858,5 +858,72 @@ describe('config.ts', () => {
       expect(Object.keys(overrides)).toEqual([]);
       expect('high' in Object.prototype.toString).toBe(false);
     });
+
+    it('should safely merge null/non-object profiles, tiers, and models, canonicalize padded model refs, and warn on malformed values', () => {
+      const base: RouterConfig = {
+        profiles: {
+          auto: {
+            high: { model: 'openai/gpt-6.3-astra', thinking: 'high' },
+            medium: { model: 'openai/gpt-6.2-sol' },
+          },
+        },
+        models: {
+          sol: { model: 'openai/gpt-6.2-sol' },
+        },
+      };
+      const malformedOverride = {
+        profiles: {
+          auto: {
+            high: 'openai/gpt-6-luna',
+          },
+          nulled: null,
+        },
+        models: 'not-a-map',
+      } as unknown as Partial<RouterConfig>;
+
+      const merged = mergeConfig(base, malformedOverride);
+      expect(merged.models).toEqual({ sol: { model: 'openai/gpt-6.2-sol' } });
+
+      const { config, warnings } = normalizeConfig({
+        ...merged,
+        classifierModel: false,
+        profiles: {
+          ...merged.profiles,
+          padded: {
+            high: {
+              model: ' anthropic / claude-opus-5-6 ',
+              fallbacks: [' sol ', ' openai / gpt-6.3-astra ', 123],
+            },
+          },
+        },
+      } as unknown as Record<string, unknown>);
+
+      // Non-object high override disabled high tier with a warning instead of spreading string chars over base.high
+      expect(config.profiles.auto?.high).toBeUndefined();
+      expect(config.profiles.auto?.medium?.model).toBe('openai/gpt-6.2-sol');
+      expect(config.profiles.nulled).toBeUndefined();
+      expect(config.profiles.padded?.high?.model).toBe(
+        'anthropic/claude-opus-5-6',
+      );
+      expect(config.profiles.padded?.high?.fallbacks).toEqual([
+        'openai/gpt-6.2-sol',
+        'openai/gpt-6.3-astra',
+      ]);
+      expect(config.classifierModel).toBeUndefined();
+      expect(
+        warnings.some((w) =>
+          w.includes('Profile "auto" high tier must be an object'),
+        ),
+      ).toBe(true);
+      expect(
+        warnings.some((w) => w.includes('Profile "nulled" has no valid tiers')),
+      ).toBe(true);
+      expect(warnings.some((w) => w.includes('expected a model string'))).toBe(
+        true,
+      );
+      expect(warnings.some((w) => w.includes('Invalid classifierModel'))).toBe(
+        true,
+      );
+    });
   });
 });

@@ -475,6 +475,10 @@ export const decideRouting = (
       const multiLinePrompt = hasMinLines(prompt, 4);
       let cachedHasTools: boolean | undefined;
       const hasTools = () => (cachedHasTools ??= hasToolResults(context));
+      let cachedRecentHasPlan: boolean | undefined;
+      const recentHasPlan = () =>
+        (cachedRecentHasPlan ??=
+          getRecentConversationText(context).includes('plan:'));
 
       // Sticky phase adjustments
       const highThreshold = Math.max(
@@ -533,8 +537,7 @@ export const decideRouting = (
         previousDecision?.phase === 'planning' &&
         !hasTools() &&
         phaseBias > 0 &&
-        (wordCount > lowThreshold ||
-          !getRecentConversationText(context).includes('plan:'))
+        (wordCount > lowThreshold || !recentHasPlan())
       ) {
         phase = 'planning';
         tier = 'high';
@@ -543,7 +546,7 @@ export const decideRouting = (
       } else if (
         hasTools() ||
         previousDecision?.phase === 'implementation' ||
-        getRecentConversationText(context).includes('plan:')
+        recentHasPlan()
       ) {
         phase = 'implementation';
         tier = 'medium';
@@ -595,11 +598,28 @@ const STANDARD_IMAGE_MIME_TYPES = new Set([
   'image/webp',
 ]);
 
+const resolveMaxClassifierImages = (
+  classifierModel: ClassifierModel<ClassifierApi>,
+): number => {
+  let limit = MAX_CLASSIFIER_IMAGES;
+  const imageLimits = classifierModel.inputLimits?.images;
+  for (const raw of [imageLimits?.maxPerRequest, imageLimits?.maxPerMessage]) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      limit = Math.min(limit, Math.max(0, Math.floor(raw)));
+    }
+  }
+  return limit;
+};
+
 export const selectClassifierImages = (
   classifierModel: ClassifierModel<ClassifierApi>,
   images: readonly ImageContent[],
 ): ImageContent[] => {
   if (!classifierModel.input?.includes('image') || images.length === 0) {
+    return [];
+  }
+  const maxImages = resolveMaxClassifierImages(classifierModel);
+  if (maxImages <= 0) {
     return [];
   }
 
@@ -622,7 +642,7 @@ export const selectClassifierImages = (
 
   return images
     .filter((img) => allowedMimeTypes.has(img.mimeType))
-    .slice(0, MAX_CLASSIFIER_IMAGES);
+    .slice(0, maxImages);
 };
 
 const parseNonNegativeNumber = (value: unknown): number | undefined =>
@@ -756,9 +776,22 @@ export const runNativeClassifier = async (
       );
     }
   } else {
-    if (!modelRegistry.findOfType) return undefined;
     const { provider, modelId } = parseCanonicalModelRef(classifierModelRef);
-    classifierModel = modelRegistry.findOfType('classifier', provider, modelId);
+    if (modelRegistry.getAvailableOfType) {
+      const available = await modelRegistry.getAvailableOfType(
+        'classifier',
+        provider,
+        signal ? { signal } : undefined,
+      );
+      if (signal?.aborted) return undefined;
+      classifierModel = available.find((m) => m.id === modelId);
+    } else if (modelRegistry.findOfType) {
+      classifierModel = modelRegistry.findOfType(
+        'classifier',
+        provider,
+        modelId,
+      );
+    }
   }
 
   if (!classifierModel) return undefined;
@@ -930,7 +963,15 @@ export const runClassifier = async (
     // 2. Fall back to prompt-based classification on a chat LLM
     if (!modelRegistry.streamSimple) return undefined;
     const model = findModelByRef(classifierModelRef, modelRegistry);
-    if (!model) return undefined;
+    if (
+      !model ||
+      model.provider === 'router' ||
+      model.api === 'pi-virtual' ||
+      (modelRegistry.hasConfiguredAuth &&
+        !modelRegistry.hasConfiguredAuth(model))
+    ) {
+      return undefined;
+    }
 
     const promptText = getLastUserText(context, callOptions.userMessage);
     const historyText = getRecentConversationText(context, 4);

@@ -655,5 +655,63 @@ describe('commands.ts', () => {
       });
       expect(actions.syncPiThinkingLevel).not.toHaveBeenCalled();
     });
+
+    it('should reject /router fix for removed profiles and handle case-insensitive subcommands/completions while preserving mixed-case profile shorthand', async () => {
+      const selectMock =
+        vi.fn<
+          (
+            title: string,
+            options: string[],
+            opts?: ExtensionUIDialogOptions,
+          ) => Promise<string | undefined>
+        >();
+      const { state, actions, ctx, cmd } = setupCommand({ select: selectMock });
+      state.currentConfig.profiles.MyMixedProfile = {
+        medium: { model: 'openai/gpt-6.2-sol' },
+      };
+
+      // Case-insensitive built-in subcommands & argument completions
+      expect(cmd.getArgumentCompletions!('PI')?.map((c) => c.value)).toEqual([
+        'pin',
+      ]);
+      expect(
+        cmd.getArgumentCompletions!('thinking HIGH x')?.map((c) => c.value),
+      ).toEqual(['thinking high xhigh']);
+      await cmd.handler('PIN low', ctx);
+      expect(state.pinnedTierByProfile.balanced).toBe('low');
+
+      // Mixed-case profile shorthand still resolves verbatim
+      await cmd.handler('MyMixedProfile', ctx);
+      expect(actions.switchToRouterProfile).toHaveBeenCalledWith(
+        'MyMixedProfile',
+        ctx,
+      );
+
+      // /router fix rejects when lastDecision.profile is no longer configured
+      state.lastDecision = {
+        profile: 'deletedProfile',
+        tier: 'medium',
+        phase: 'implementation',
+        targetProvider: 'openai',
+        targetModelId: 'gpt-6.2-sol',
+        targetLabel: 'openai/gpt-6.2-sol',
+        reasoning: 'Old profile',
+        thinking: 'medium',
+        timestamp: Date.now(),
+      };
+      await cmd.handler('fix high', ctx);
+      expect(ctx.ui.notify).toHaveBeenLastCalledWith(
+        'Last routed profile "deletedProfile" is no longer configured.',
+        'error',
+      );
+      expect(state.pinnedTierByProfile.deletedProfile).toBeUndefined();
+
+      await cmd.handler('fix', ctx);
+      expect(selectMock).not.toHaveBeenCalled();
+      expect(ctx.ui.notify).toHaveBeenLastCalledWith(
+        'Last routed profile "deletedProfile" is no longer configured.',
+        'error',
+      );
+    });
   });
 });

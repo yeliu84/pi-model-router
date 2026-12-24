@@ -2,6 +2,24 @@
 
 All notable changes to `@yeliu84/pi-model-router` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Preserved the active routed model on Pi `1.11.0`'s Claude 5.6 `schema_enforcement_failed` strict-tool fallback retries (`anthropic_strict_tools_fallback` / `bedrock_strict_tools_fallback` diagnostics) so remediated non-strict retries retain the primary model and prompt cache, while still rotating to tier fallbacks if a subsequent attempt fails.
+
+### Changed
+
+- Updated peer-tested Pi packages to `1.11.0` (including compatibility with Claude Opus 5.6 / Sonnet 5.6, Gemini Helium, Cloudflare Clef 2, and custom `models.json` `"type": "classifier"` definitions and `classifierModelOverrides`), `oxfmt` to `^0.84.0`, and `typescript` to `^7.1.2`.
+- Honored per-model `inputLimits.images.maxPerRequest` and `inputLimits.images.maxPerMessage` in `selectClassifierImages` (including skipping 0-image classifiers during `"auto"` vision selection), and resolved explicit `classifierModel` references via credential-filtered `getAvailableOfType('classifier', provider)` so unavailable native classifiers (such as `openai/gpt-6-luna` under ChatGPT OAuth or dual `chat` + `classifier` `models.json` entries) fall through cleanly without failing network requests.
+- Updated `model-router.example.json`, `model-router.schema.json`, `README.md`, and `docs/ARCHITECTURE.md` for Pi `1.11.0` (`anthropic/claude-opus-5-6`, `anthropic/claude-sonnet-5-6`, Cloudflare Clef 2, and `models.json` decision models).
+
+### Fixed
+
+- Hardened `mergeConfig` and `normalizeConfig` against `null` / non-object `profiles`, profile entries, tier overrides, and `models` maps, canonicalized whitespace around `"provider/model"` references across aliases, tiers, fallbacks, and `classifierModel`, and added warnings for malformed tier, fallback, and `classifierModel` values.
+- Rejected unsafe `Object.prototype` profile keys and blank target identifiers in `isRoutingDecision`, guarded `/router fix` when `lastDecision.profile` is no longer configured, matched `/router` subcommands and `/router thinking <tier>` completions case-insensitively while preserving mixed-case profile shorthand, and guarded chat-LLM classification against virtual (`router/*` / `pi-virtual`) or unauthenticated models.
+- Displayed the active routed target in the status bar instead of remaining stuck on `-> waiting` when a profile is pinned to an unconfigured tier or downgraded from `[pin:high]` by `maxSessionBudget`.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

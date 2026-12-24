@@ -2808,5 +2808,96 @@ describe('provider.ts (virtual models)', () => {
       expect(mockState.lastDecision?.thinking).toBe('medium');
       mockState.activeRunTurns = undefined;
     });
+
+    it('should preserve Claude 5.6 on Pi 1.11.0 schema_enforcement_failed strict-tool fallback retry, and rotate if a subsequent attempt still fails', async () => {
+      mockState.currentConfig = normalizeConfig({
+        profiles: {
+          balanced: {
+            high: {
+              model: 'anthropic/claude-opus-5-6',
+              thinking: 'high',
+              fallbacks: ['openai/gpt-6.3-astra'],
+            },
+          },
+        },
+      }).config;
+      mockState.currentModelRegistry = {
+        find: (provider, id) =>
+          createTestModel({
+            provider,
+            id,
+            api:
+              provider === 'anthropic'
+                ? 'anthropic-messages'
+                : 'openai-responses',
+            reasoning: true,
+            contextWindow: 1_000_000,
+          }),
+        hasConfiguredAuth: () => true,
+      };
+      mockState.lastExtensionContext = {
+        modelRegistry: mockState.currentModelRegistry,
+      };
+
+      const vm = registerBalancedVm();
+      const firstRoute = await vm.route(
+        buildRequest({
+          messages: [createUserMsg('design the migration plan')],
+        }),
+        mockState.lastExtensionContext,
+      );
+      expect(firstRoute.model.id).toBe('claude-opus-5-6');
+
+      // Attempt 1 fails with schema_enforcement_failed while hasPreferredStrictTools was true:
+      // Pi 1.11.0 records anthropic_strict_tools_fallback and disables strict tools for the session.
+      const strictToolsFailed = createFailedAttempt(
+        'anthropic',
+        'claude-opus-5-6',
+        "Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again",
+      );
+      strictToolsFailed.message.rawStopReason = 'schema_enforcement_failed';
+      strictToolsFailed.message.diagnostics = [
+        {
+          type: 'anthropic_strict_tools_fallback',
+          timestamp: Date.now(),
+          details: { reason: 'schema_enforcement_failed' },
+        },
+      ];
+
+      const selfHealingRetry = await vm.route(
+        buildRequest({
+          reason: 'retry',
+          state: firstRoute.state,
+          failed: strictToolsFailed,
+          messages: [createUserMsg('design the migration plan')],
+        }),
+        mockState.lastExtensionContext,
+      );
+      expect(selfHealingRetry.model.provider).toBe('anthropic');
+      expect(selfHealingRetry.model.id).toBe('claude-opus-5-6');
+      expect(mockState.lastDecision?.isFallback).toBeUndefined();
+      expect(mockState.lastDecision?.reasoning).toContain(
+        'Retrying anthropic/claude-opus-5-6 with non-strict tools after strict schema enforcement failure.',
+      );
+
+      // If Attempt 2 still fails without anthropic_strict_tools_fallback, Attempt 3 rotates to fallback
+      const unrecoverableStrictFailure = createFailedAttempt(
+        'anthropic',
+        'claude-opus-5-6',
+        "Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again",
+      );
+      const fallbackRetry = await vm.route(
+        buildRequest({
+          reason: 'retry',
+          state: selfHealingRetry.state,
+          failed: unrecoverableStrictFailure,
+          messages: [createUserMsg('design the migration plan')],
+        }),
+        mockState.lastExtensionContext,
+      );
+      expect(fallbackRetry.model.provider).toBe('openai');
+      expect(fallbackRetry.model.id).toBe('gpt-6.3-astra');
+      expect(mockState.lastDecision?.isFallback).toBe(true);
+    });
   });
 });

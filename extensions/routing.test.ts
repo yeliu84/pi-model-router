@@ -1593,5 +1593,163 @@ describe('routing.ts', () => {
       );
       expect(upgradeRes?.tier).toBe('high');
     });
+
+    it('should respect inputLimits.images.maxPerRequest and maxPerMessage in selectClassifierImages and auto selection', async () => {
+      const sampleImages: ImageContent[] = [
+        { type: 'image', data: '1', mimeType: 'image/png' },
+        { type: 'image', data: '2', mimeType: 'image/jpeg' },
+        { type: 'image', data: '3', mimeType: 'image/png' },
+        { type: 'image', data: '4', mimeType: 'image/jpeg' },
+        { type: 'image', data: '5', mimeType: 'image/png' },
+      ];
+
+      // Pi 1.11.0 classifierModelOverrides / custom models.json classifier with maxPerRequest: 2
+      const overriddenJev = createNativeClassifier<'typesafe-system-one'>({
+        input: ['text', 'image'],
+        inputLimits: { images: { maxPerRequest: 2 } },
+      });
+      expect(
+        selectClassifierImages(overriddenJev, sampleImages).map((i) => i.data),
+      ).toEqual(['1', '2']);
+
+      // Tighter maxPerMessage wins over maxPerRequest
+      const perMessageLimited = createNativeClassifier<'typesafe-system-one'>({
+        input: ['text', 'image'],
+        inputLimits: { images: { maxPerRequest: 4, maxPerMessage: 1 } },
+      });
+      expect(
+        selectClassifierImages(perMessageLimited, sampleImages).map(
+          (i) => i.data,
+        ),
+      ).toEqual(['1']);
+
+      // Cloudflare Clef 2 (maxPerRequest: 32) remains capped at router's 4-image per-turn budget
+      const clef2 = createNativeClassifier<'cloudflare-workers-ai-system-one'>({
+        id: '@cf/cloudflare/clef-2',
+        name: 'Clef 2',
+        api: 'cloudflare-workers-ai-system-one',
+        provider: 'cloudflare-workers-ai',
+        baseUrl: 'https://api.cloudflare.com/client/v4/accounts/acc/ai',
+        input: ['text', 'image'],
+        compat: { imageInput: 'images' },
+        inputLimits: { images: { maxPerRequest: 32 } },
+      });
+      expect(
+        selectClassifierImages(clef2, sampleImages).map((i) => i.data),
+      ).toEqual(['1', '2', '3', '4']);
+
+      // maxPerRequest: 0 disables image attachments and causes "auto" to prefer another vision classifier
+      const zeroImageLimit = createNativeClassifier<'typesafe-system-one'>({
+        id: 'jev-no-images',
+        provider: 'typesafe',
+        input: ['text', 'image'],
+        inputLimits: { images: { maxPerRequest: 0 } },
+      });
+      expect(selectClassifierImages(zeroImageLimit, sampleImages)).toEqual([]);
+
+      const classifyFn = vi.fn().mockResolvedValue(
+        createClassifyResult('high', {
+          api: 'cloudflare-workers-ai-system-one',
+          provider: 'cloudflare-workers-ai',
+          model: '@cf/cloudflare/clef-2',
+        }),
+      );
+      const autoRes = await runNativeClassifier(
+        'auto',
+        {
+          ...mockRegistry,
+          getAvailableOfType: vi
+            .fn()
+            .mockResolvedValue([zeroImageLimit, clef2]),
+          classify: classifyFn,
+        },
+        createUserCtx([
+          { type: 'text', text: 'Inspect these screenshots' },
+          ...sampleImages,
+        ]),
+      );
+      expect(autoRes?.tier).toBe('high');
+      expect(classifyFn).toHaveBeenCalledWith(
+        clef2,
+        expect.objectContaining({
+          images: sampleImages.slice(0, 4),
+        }),
+        undefined,
+      );
+    });
+
+    it('should use getAvailableOfType for explicit classifierModel refs (e.g. dual chat+classifier IDs under OAuth) and guard virtual/unauthenticated chat classifiers', async () => {
+      const { stream } = createTextDeltaStream([
+        'Tier: medium\n',
+        'Reasoning: Standard implementation via chat fallback.',
+      ]);
+      const classifyFn = vi.fn();
+      const findOfTypeFn = vi.fn().mockReturnValue(
+        createNativeClassifier<'openai-decisions'>({
+          id: 'gpt-6-luna',
+          api: 'openai-decisions',
+          provider: 'openai',
+        }),
+      );
+      const getAvailableOfTypeFn = vi.fn().mockResolvedValue([]);
+      const streamSimpleFn = vi.fn().mockReturnValue(stream);
+
+      // Under ChatGPT OAuth, getAvailableOfType('classifier', 'openai') filters out gpt-6-luna Decisions,
+      // so runClassifier skips doomed native classify() and falls through cleanly to chat streamSimple.
+      const oauthRes = await runClassifier(
+        'openai/gpt-6-luna',
+        {
+          find: (p, id) =>
+            p === 'openai' && id === 'gpt-6-luna'
+              ? createClassifierModel(p, id)
+              : undefined,
+          hasConfiguredAuth: () => true,
+          getAvailableOfType: getAvailableOfTypeFn,
+          findOfType: findOfTypeFn,
+          classify: classifyFn,
+          streamSimple: streamSimpleFn,
+        },
+        context,
+      );
+      expect(getAvailableOfTypeFn).toHaveBeenCalledWith(
+        'classifier',
+        'openai',
+        undefined,
+      );
+      expect(classifyFn).not.toHaveBeenCalled();
+      expect(streamSimpleFn).toHaveBeenCalledTimes(1);
+      expect(oauthRes).toEqual({
+        tier: 'medium',
+        reasoning: 'Standard implementation via chat fallback.',
+      });
+
+      // Virtual models (router/* / pi-virtual) and unauthenticated chat models are never invoked as chat classifiers
+      const guardedStream = vi.fn();
+      expect(
+        await runClassifier(
+          'router/auto',
+          {
+            find: () => ({
+              ...createClassifierModel('router', 'auto'),
+              api: 'pi-virtual',
+            }),
+            streamSimple: guardedStream,
+          },
+          context,
+        ),
+      ).toBeUndefined();
+      expect(
+        await runClassifier(
+          'openai/gpt-4o',
+          {
+            ...mockRegistry,
+            hasConfiguredAuth: () => false,
+            streamSimple: guardedStream,
+          },
+          context,
+        ),
+      ).toBeUndefined();
+      expect(guardedStream).not.toHaveBeenCalled();
+    });
   });
 });

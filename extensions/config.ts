@@ -104,13 +104,22 @@ export const resolveModelRef = (
 };
 
 const mergeTier = (
-  existing?: RoutedTierConfig,
-  next?: Partial<RoutedTierConfig>,
+  existing?: unknown,
+  next?: unknown,
 ): RoutedTierConfig | undefined => {
-  if (!existing && !next) return undefined;
-  if (!next) return existing;
-  if (!existing) return next as RoutedTierConfig;
-  return { ...existing, ...next };
+  if (next === undefined) {
+    return isObjectRecord(existing)
+      ? (existing as Partial<RoutedTierConfig> as RoutedTierConfig)
+      : undefined;
+  }
+  if (!isObjectRecord(next)) return next as RoutedTierConfig;
+  if (!isObjectRecord(existing)) {
+    return next as Partial<RoutedTierConfig> as RoutedTierConfig;
+  }
+  return {
+    ...existing,
+    ...next,
+  } as Partial<RoutedTierConfig> as RoutedTierConfig;
 };
 
 export const mergeConfig = (
@@ -118,25 +127,35 @@ export const mergeConfig = (
   override: Partial<RouterConfig>,
 ): RouterConfig => {
   const mergedProfiles: Record<string, RouterProfile> = {};
-  for (const [name, profile] of Object.entries(base.profiles)) {
-    if (isSafeObjectKey(name)) mergedProfiles[name] = profile;
+  if (isObjectRecord(base.profiles)) {
+    for (const [name, profile] of Object.entries(base.profiles)) {
+      if (isSafeObjectKey(name)) mergedProfiles[name] = profile;
+    }
   }
-  for (const [name, profile] of Object.entries(override.profiles ?? {})) {
-    if (!isSafeObjectKey(name)) continue;
-    const existing = Object.hasOwn(mergedProfiles, name)
-      ? mergedProfiles[name]
-      : undefined;
-    const nextProfile = profile as Partial<RouterProfile>;
-    mergedProfiles[name] = {
-      high: mergeTier(existing?.high, nextProfile.high),
-      medium: mergeTier(existing?.medium, nextProfile.medium),
-      low: mergeTier(existing?.low, nextProfile.low),
-    };
+  if (isObjectRecord(override.profiles)) {
+    for (const [name, profile] of Object.entries(override.profiles)) {
+      if (!isSafeObjectKey(name)) continue;
+      if (!isObjectRecord(profile)) {
+        mergedProfiles[name] = profile as RouterProfile;
+        continue;
+      }
+      const rawExisting = Object.hasOwn(mergedProfiles, name)
+        ? mergedProfiles[name]
+        : undefined;
+      const existing = isObjectRecord(rawExisting) ? rawExisting : undefined;
+      const nextProfile = profile as Partial<RouterProfile>;
+      mergedProfiles[name] = {
+        high: mergeTier(existing?.high, nextProfile.high),
+        medium: mergeTier(existing?.medium, nextProfile.medium),
+        low: mergeTier(existing?.low, nextProfile.low),
+      };
+    }
   }
 
   const mergedModels: Record<string, ModelDefinition> = {};
   for (const source of [base.models, override.models]) {
-    for (const [alias, def] of Object.entries(source ?? {})) {
+    if (!isObjectRecord(source)) continue;
+    for (const [alias, def] of Object.entries(source)) {
       if (isSafeObjectKey(alias)) mergedModels[alias] = def;
     }
   }
@@ -173,6 +192,11 @@ export const parseCanonicalModelRef = (
   return { provider, modelId };
 };
 
+const formatCanonicalModelRef = (value: string): string => {
+  const { provider, modelId } = parseCanonicalModelRef(value);
+  return `${provider}/${modelId}`;
+};
+
 /**
  * Validate and normalize the models map from config.
  */
@@ -195,16 +219,17 @@ export const normalizeModelsMap = (
       continue;
     }
 
-    const model = typeof entry.model === 'string' ? entry.model.trim() : '';
-    if (!model) {
+    const rawModel = typeof entry.model === 'string' ? entry.model.trim() : '';
+    if (!rawModel) {
       warnings.push(
         `Model definition "${alias}" is missing the "model" field. Skipped.`,
       );
       continue;
     }
 
+    let model: string;
     try {
-      parseCanonicalModelRef(model);
+      model = formatCanonicalModelRef(rawModel);
     } catch (error) {
       warnings.push(
         `Model definition "${alias}": ${error instanceof Error ? error.message : String(error)}`,
@@ -250,7 +275,13 @@ export const normalizeTierConfig = (
   warnings: string[],
   models?: Record<string, ModelDefinition>,
 ): RoutedTierConfig | undefined => {
+  if (value === undefined) {
+    return undefined;
+  }
   if (!isObjectRecord(value)) {
+    warnings.push(
+      `Profile "${profileName}" ${tier} tier must be an object. Tier disabled.`,
+    );
     return undefined;
   }
 
@@ -269,8 +300,7 @@ export const normalizeTierConfig = (
   aliasDefinition = resolved.definition;
   let parsedModel: string;
   try {
-    parseCanonicalModelRef(resolved.canonicalRef);
-    parsedModel = resolved.canonicalRef;
+    parsedModel = formatCanonicalModelRef(resolved.canonicalRef);
   } catch (error) {
     warnings.push(
       `Profile "${profileName}" ${tier} tier: ${error instanceof Error ? error.message : String(error)} Tier disabled.`,
@@ -291,15 +321,20 @@ export const normalizeTierConfig = (
     for (const f of value.fallbacks) {
       if (typeof f === 'string') {
         // Resolve aliases in fallbacks too
-        const resolvedFallback = resolveModelRef(f, models);
+        const resolvedFallback = resolveModelRef(f.trim(), models);
         try {
-          parseCanonicalModelRef(resolvedFallback.canonicalRef);
-          fallbacks.push(resolvedFallback.canonicalRef);
+          fallbacks.push(
+            formatCanonicalModelRef(resolvedFallback.canonicalRef),
+          );
         } catch (error) {
           warnings.push(
             `Invalid fallback model "${f}" in profile "${profileName}" ${tier} tier: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
+      } else {
+        warnings.push(
+          `Invalid fallback model "${String(f)}" in profile "${profileName}" ${tier} tier: expected a model string.`,
+        );
       }
     }
   }
@@ -458,9 +493,8 @@ export const normalizeConfig = (
       hasModels ? normalizedModels : undefined,
     );
     try {
-      parseCanonicalModelRef(resolved.canonicalRef);
       return {
-        model: resolved.canonicalRef,
+        model: formatCanonicalModelRef(resolved.canonicalRef),
         ...(thinking ? { thinking } : {}),
       };
     } catch (error) {
@@ -493,6 +527,10 @@ export const normalizeConfig = (
         'classifierModel object is missing the "model" field. Ignored.',
       );
     }
+  } else if (rawClassifier !== undefined && rawClassifier !== null) {
+    warnings.push(
+      'Invalid classifierModel: expected a non-empty string or { model, thinking } object. Ignored.',
+    );
   }
 
   return {

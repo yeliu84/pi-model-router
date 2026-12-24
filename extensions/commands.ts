@@ -102,8 +102,9 @@ export const registerCommands = <
   const getSubcommandCompletions = (
     prefix: string,
   ): AutocompleteItem[] | null => {
+    const normalized = prefix.toLowerCase();
     const items = SUBCOMMAND_DETAILS.filter((s) =>
-      s.name.startsWith(prefix),
+      s.name.startsWith(normalized),
     ).map((s) => ({
       value: s.name,
       label: s.name,
@@ -145,8 +146,9 @@ export const registerCommands = <
       );
     }
 
-    if (args.length === 2 && (isRouterTier(args[0]) || args[0] === 'all')) {
-      const tier = args[0];
+    const firstArg = (args[0] ?? '').toLowerCase();
+    if (args.length === 2 && (isRouterTier(firstArg) || firstArg === 'all')) {
+      const tier = firstArg;
       const levelPrefix = (args[1] ?? '').toLowerCase();
       return completeStaticValues(
         `thinking ${tier}`,
@@ -467,6 +469,15 @@ export const registerCommands = <
           ctx.ui.notify('No recent routing decision to fix.', 'warning');
           return;
         }
+        if (
+          !resolveProfileName(state.currentConfig, state.lastDecision.profile)
+        ) {
+          ctx.ui.notify(
+            `Last routed profile "${state.lastDecision.profile}" is no longer configured.`,
+            'error',
+          );
+          return;
+        }
         const interactive = await promptInteractiveChoice(
           ctx,
           `Fix router/${state.lastDecision.profile} decision`,
@@ -487,6 +498,13 @@ export const registerCommands = <
     }
     if (!state.lastDecision) {
       ctx.ui.notify('No recent routing decision to fix.', 'warning');
+      return;
+    }
+    if (!resolveProfileName(state.currentConfig, state.lastDecision.profile)) {
+      ctx.ui.notify(
+        `Last routed profile "${state.lastDecision.profile}" is no longer configured.`,
+        'error',
+      );
       return;
     }
     state.pinnedTierByProfile[state.lastDecision.profile] = tier;
@@ -586,7 +604,7 @@ export const registerCommands = <
         return getSubcommandCompletions(parts[0]);
       }
 
-      const subcommand = parts[0];
+      const subcommand = parts[0].toLowerCase();
       const subArgs = parts.slice(1);
       if (hasTrailingSpace && parts.length === 1) {
         subArgs.push('');
@@ -652,7 +670,8 @@ export const registerCommands = <
     },
     handler: async (args, ctx) => {
       const parts = args?.trim().split(/\s+/) ?? [];
-      const subcommand = parts[0];
+      const rawSubcommand = parts[0];
+      const subcommand = rawSubcommand?.toLowerCase();
       const subArgs = parts.slice(1);
 
       switch (subcommand) {
@@ -707,17 +726,17 @@ export const registerCommands = <
           );
           break;
         default:
-          if (subcommand) {
+          if (rawSubcommand) {
             // Check if subcommand is actually a profile name (backwards compatible-ish with /router-on)
-            if (resolveProfileName(state.currentConfig, subcommand)) {
+            if (resolveProfileName(state.currentConfig, rawSubcommand)) {
               if (subArgs.length > 0) {
                 ctx.ui.notify(
-                  `Usage: /router ${subcommand} (no extra arguments allowed)`,
+                  `Usage: /router ${rawSubcommand} (no extra arguments allowed)`,
                   'error',
                 );
                 return;
               }
-              if (await actions.switchToRouterProfile(subcommand, ctx)) {
+              if (await actions.switchToRouterProfile(rawSubcommand, ctx)) {
                 ctx.ui.notify(
                   `Router enabled with profile: ${state.selectedProfile}`,
                   'info',
@@ -725,7 +744,7 @@ export const registerCommands = <
               }
             } else {
               ctx.ui.notify(
-                `Unknown router subcommand: ${subcommand}. Try /router help`,
+                `Unknown router subcommand: ${rawSubcommand}. Try /router help`,
                 'error',
               );
             }

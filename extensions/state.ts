@@ -16,12 +16,15 @@ import {
 export const isRoutingDecision = (value: unknown): value is RoutingDecision =>
   isObjectRecord(value) &&
   typeof value.profile === 'string' &&
+  isSafeObjectKey(value.profile) &&
   isRouterTier(value.tier) &&
   (value.phase === 'planning' ||
     value.phase === 'implementation' ||
     value.phase === 'lightweight') &&
   typeof value.targetProvider === 'string' &&
+  value.targetProvider.trim().length > 0 &&
   typeof value.targetModelId === 'string' &&
+  value.targetModelId.trim().length > 0 &&
   typeof value.targetLabel === 'string' &&
   typeof value.reasoning === 'string' &&
   isThinkingLevel(value.thinking) &&

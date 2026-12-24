@@ -9,7 +9,12 @@ import type {
   RouterModelCapabilityLookup,
   ModelCooldownEntry,
 } from './types';
-import { getUnsupportedTiers, ROUTER_TIERS } from './config';
+import {
+  getUnsupportedTiers,
+  resolveProfileName,
+  ROUTER_TIERS,
+} from './config';
+import { resolveAvailableTier } from './routing';
 
 const getEffectiveThinking = (
   thinkingByProfile: RouterThinkingByProfile,
@@ -135,7 +140,17 @@ export const updateStatus = (
   if (activeRouterProfile) {
     const matchesProfile =
       lastDecision && lastDecision.profile === activeRouterProfile;
-    const matchesPin = activePin ? lastDecision?.tier === activePin : true;
+    const activeProfile = resolveProfileName(currentConfig, activeRouterProfile)
+      ? currentConfig.profiles[activeRouterProfile]
+      : undefined;
+    const expectedPinTier =
+      activePin && activeProfile
+        ? resolveAvailableTier(activeProfile, activePin)
+        : activePin;
+    const matchesPin = expectedPinTier
+      ? lastDecision?.tier === expectedPinTier ||
+        Boolean(lastDecision?.isBudgetForced && expectedPinTier === 'high')
+      : true;
 
     let statusText: string;
     if (lastDecision && matchesProfile && matchesPin) {

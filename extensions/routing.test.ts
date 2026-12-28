@@ -2132,5 +2132,87 @@ describe('routing.ts', () => {
       ).toBeUndefined();
       expect(guardedStream).not.toHaveBeenCalled();
     });
+
+    it('should stop hasUnresolvedPriorToolError at synthetic compaction or branch_summary boundaries and support OpenRouter subq-snap-1.3 vision classifier', async () => {
+      const u1 = createUserMsg('run tests');
+      const errTool: ToolResultMessage = {
+        ...createToolResultMsg('c1', 'bash', '1 failing test'),
+        isError: true,
+      };
+      const a1 = createAssistantMsg('Tests failed.');
+      const branchSummary = createUserMsg(
+        'The following is a summary of a branch that this conversation came back from:\nWe explored another approach.',
+      );
+      const compactionSummary = createUserMsg(
+        'The conversation history before this point was compacted into the following summary:\nEarlier context.',
+      );
+      const a2Clean = createAssistantMsg('Clean answer after summary.');
+      const uNext = createUserMsg('update the config');
+
+      // Branch summary immediately after an errored turn blocks leaking abandoned-branch tool error
+      expect(
+        hasUnresolvedPriorToolError(
+          { messages: [u1, errTool, a1, branchSummary, uNext] },
+          uNext,
+        ),
+      ).toBe(false);
+
+      // Clean assistant turn after a compaction/branch summary without an intervening user message
+      // also stops at the synthetic summary boundary rather than scanning pre-summary tool errors
+      expect(
+        hasUnresolvedPriorToolError(
+          { messages: [u1, errTool, compactionSummary, a2Clean, uNext] },
+          uNext,
+        ),
+      ).toBe(false);
+
+      // Incremental snippet clipping handles huge outputs, Unicode spaces, trailing spaces, and UTF-16 surrogates
+      const exact320WithTrailingSpaces = `${'a'.repeat(320)}   \u3000\n\t`;
+      const over320WithEmojiBoundary = `${'b'.repeat(318)}🚀extra`;
+      const history = formatClassifierHistory(
+        {
+          messages: [
+            createUserMsg([
+              { type: 'text', text: '  first\u3000part  ' },
+              { type: 'text', text: '  second\tpart  ' },
+            ]),
+            createToolResultMsg('t1', 'read', exact320WithTrailingSpaces),
+            createToolResultMsg('t2', 'bash', over320WithEmojiBoundary),
+            uNext,
+          ],
+        },
+        uNext,
+      );
+      expect(history).toBe(
+        [
+          'user: first part second part',
+          `tool read [ok]: ${'a'.repeat(320)}`,
+          `tool bash [ok]: ${'b'.repeat(318)}…`,
+        ].join('\n'),
+      );
+
+      // Pi 1.12.0 OpenRouter subquadratic/subq-snap-1.3 vision classifier (state-image-urls) accepts WebP/PNG/JPEG
+      const subqSnap = createNativeClassifier<'typesafe-system-one'>({
+        id: 'subquadratic/subq-snap-1.3',
+        name: 'Subquadratic: SubQ Snap 1.3',
+        api: 'typesafe-system-one',
+        provider: 'openrouter',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        input: ['text', 'image'],
+        contextWindow: 393_216,
+        compat: {
+          imageInput: 'state-image-urls',
+          sendImageOptInHeader: false,
+        },
+      });
+      const mixedImages: ImageContent[] = [
+        { type: 'image', mimeType: 'image/webp', data: 'w1' },
+        { type: 'image', mimeType: 'image/png', data: 'p1' },
+        { type: 'image', mimeType: 'image/gif', data: 'g1' },
+      ];
+      expect(
+        selectClassifierImages(subqSnap, mixedImages).map((i) => i.data),
+      ).toEqual(['w1', 'p1']);
+    });
   });
 });

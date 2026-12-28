@@ -59,7 +59,7 @@ export const parsePositiveNumber = (value: unknown): number | undefined =>
 
 const parseThinkingLevels = (value: unknown): ThinkingLevel[] | undefined => {
   if (!Array.isArray(value)) return undefined;
-  const filtered = value.filter(isThinkingLevel);
+  const filtered = [...new Set(value.filter(isThinkingLevel))];
   return filtered.length > 0 ? filtered : undefined;
 };
 

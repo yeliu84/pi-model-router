@@ -184,9 +184,6 @@ export const getRecentConversationText = (
   return recent.reverse().join('\n');
 };
 
-const collapseWhitespace = (text: string): string =>
-  text.replace(/\s+/g, ' ').trim();
-
 const sliceUtf16Safe = (text: string, maxUnits: number): string => {
   if (text.length <= maxUnits) return text;
   if (maxUnits <= 0) return '';
@@ -196,24 +193,55 @@ const sliceUtf16Safe = (text: string, maxUnits: number): string => {
   return text.slice(0, end);
 };
 
-const clipSnippet = (
-  text: string,
-  maxChars = CLASSIFIER_HISTORY_SNIPPET_CHARS,
-): string =>
-  text.length <= maxChars ? text : `${sliceUtf16Safe(text, maxChars - 1)}…`;
+const isWhitespaceCode = (code: number, ch: string): boolean =>
+  code <= 0x20
+    ? code === 0x20 || (code >= 0x09 && code <= 0x0d)
+    : code >= 0x85 && /\s/.test(ch);
 
-const extractVisibleMessageText = (
+const extractClippedVisibleText = (
   content: string | Message['content'],
+  maxChars = CLASSIFIER_HISTORY_SNIPPET_CHARS,
 ): string => {
+  if (maxChars <= 0) return '';
+  let out = '';
+  let pendingSpace = false;
+
+  const appendSegment = (segment: string): boolean => {
+    if (out.length > 0) pendingSpace = true;
+    for (let i = 0; i < segment.length; i++) {
+      const code = segment.charCodeAt(i);
+      const ch = segment[i];
+      if (isWhitespaceCode(code, ch)) {
+        if (out.length > 0) pendingSpace = true;
+        continue;
+      }
+      if (pendingSpace) {
+        if (out.length + 1 > maxChars) {
+          out = `${sliceUtf16Safe(out, maxChars - 1)}…`;
+          return false;
+        }
+        out += ' ';
+        pendingSpace = false;
+      }
+      if (out.length + 1 > maxChars) {
+        out = `${sliceUtf16Safe(out, maxChars - 1)}…`;
+        return false;
+      }
+      out += ch;
+    }
+    return true;
+  };
+
   if (typeof content === 'string') {
-    return collapseWhitespace(content);
+    appendSegment(content);
+    return out;
   }
-  return collapseWhitespace(
-    content
-      .map((part) => (part.type === 'text' ? part.text : ''))
-      .filter(Boolean)
-      .join(' '),
-  );
+  for (const part of content) {
+    if (part.type === 'text' && part.text.length > 0) {
+      if (!appendSegment(part.text)) break;
+    }
+  }
+  return out;
 };
 
 const findPriorHistoryEndIndex = (
@@ -269,7 +297,7 @@ export const formatClassifierHistory = (
       continue;
     }
     if (msg.role === 'user') {
-      const text = clipSnippet(extractVisibleMessageText(msg.content));
+      const text = extractClippedVisibleText(msg.content);
       const hasImg =
         Array.isArray(msg.content) &&
         msg.content.some((part) => part.type === 'image');
@@ -279,7 +307,7 @@ export const formatClassifierHistory = (
         if (!pushEntry('user: [image]')) break;
       }
     } else if (msg.role === 'assistant') {
-      const text = clipSnippet(extractVisibleMessageText(msg.content));
+      const text = extractClippedVisibleText(msg.content);
       const toolNames = Array.isArray(msg.content)
         ? msg.content
             .filter(
@@ -301,7 +329,7 @@ export const formatClassifierHistory = (
         if (!pushEntry(`assistant${tagLabel}${text ? `: ${text}` : ''}`)) break;
       }
     } else if (msg.role === 'toolResult') {
-      const text = clipSnippet(extractVisibleMessageText(msg.content));
+      const text = extractClippedVisibleText(msg.content);
       const status = msg.isError ? 'error' : 'ok';
       if (
         !pushEntry(`tool ${msg.toolName} [${status}]${text ? `: ${text}` : ''}`)
@@ -324,7 +352,7 @@ export const hasUnresolvedPriorToolError = (
     const msg = context.messages[i];
     if (msg.role === 'system') continue;
     if (msg.role === 'user') {
-      if (!isSyntheticSummaryMessage(msg) && enteredPriorAgentTurn) {
+      if (isSyntheticSummaryMessage(msg) || enteredPriorAgentTurn) {
         return false;
       }
       continue;

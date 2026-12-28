@@ -282,7 +282,8 @@ const estimateMessagesTokens = (messages: readonly Message[]): number => {
       else if (part.type === 'thinking' && !part.redacted)
         chars += part.thinking.length;
       else if (part.type === 'toolCall')
-        chars += part.name.length + JSON.stringify(part.arguments).length;
+        chars +=
+          part.name.length + (JSON.stringify(part.arguments) ?? '').length;
       else if (part.type === 'image') images++;
     }
   }
@@ -383,28 +384,50 @@ export const supportsCacheSafeEffortChange = (
   return false;
 };
 
+/**
+ * Whether switching between `'off'` and a non-`'off'` thinking level changes
+ * top-level request structure instead of being encoded in-band (`anthropic-messages`
+ * toggles `thinking.type: "disabled"` vs `"adaptive"` + effort markers, and
+ * `openai-responses` omits `configuration_update` items and `include` when `'off'`,
+ * whereas `openai-codex-responses` sends `'off'` in-band as `effort: "none"`).
+ */
+const cannotCrossOffInBand = (model: Model<Api>): boolean =>
+  (model.api === 'anthropic-messages' || model.api === 'openai-responses') &&
+  model.thinkingLevelMap?.off !== null;
+
+const doesEffortChangeLoseWarmCache = (
+  model: Model<Api>,
+  registry: Pick<RouterModelRegistry, 'isUsingOAuth'> | undefined,
+  fromDelegated: ThinkingLevel,
+  toDelegated: ThinkingLevel,
+): boolean => {
+  if (fromDelegated === toDelegated) return false;
+  if (!supportsCacheSafeEffortChange(model, registry)) return true;
+  return (
+    cannotCrossOffInBand(model) &&
+    (fromDelegated === 'off') !== (toDelegated === 'off')
+  );
+};
+
 const resolveWarmCacheThinking = (
   warmModel: Model<Api>,
   keptTier: RouterTier,
   basePreviousThinking: ThinkingLevel,
-  lastExecutedThinking: ThinkingLevel,
+  previousEffectiveThinking: ThinkingLevel,
+  lastDelegatedThinking: ThinkingLevel,
   desiredThinking: ThinkingLevel,
   profile: RouterConfig['profiles'][string],
   registry: RouterModelRegistry,
 ): ThinkingLevel => {
   if (!supportsCacheSafeEffortChange(warmModel, registry)) {
-    return basePreviousThinking;
+    return previousEffectiveThinking;
   }
-  if (
-    warmModel.api === 'anthropic-messages' &&
-    lastExecutedThinking === 'off'
-  ) {
+  const blocksOffCrossing = cannotCrossOffInBand(warmModel);
+  if (blocksOffCrossing && lastDelegatedThinking === 'off') {
     return 'off';
   }
   const rawCandidate: ThinkingLevel =
-    warmModel.api === 'anthropic-messages' && desiredThinking === 'off'
-      ? 'low'
-      : desiredThinking;
+    blocksOffCrossing && desiredThinking === 'off' ? 'low' : desiredThinking;
   const supported = resolveThinkingLevels(
     keptTier,
     profile,
@@ -1116,6 +1139,20 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       );
     };
 
+    const clampModelThinking = (
+      tier: RouterTier,
+      rawThinking: ThinkingLevel,
+      targetModel: Model<Api>,
+    ): ThinkingLevel => {
+      if (!targetModel.reasoning) return 'off';
+      const clamped = clampThinkingLevel(
+        rawThinking,
+        resolveThinkingLevels(tier, profile, registry, targetModel),
+        targetModel.thinkingLevelMap?.off !== null,
+      );
+      return clamped !== 'off' ? clamped : 'off';
+    };
+
     const resolveDelegatedThinking = (
       tier: RouterTier,
       baseThinking: ThinkingLevel,
@@ -1126,14 +1163,14 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
     } => {
       const effectiveThinking =
         actions.getThinkingOverride(profileName, tier) ?? baseThinking;
-      const clamped = clampThinkingLevel(
+      return {
         effectiveThinking,
-        resolveThinkingLevels(tier, profile, registry, targetModel),
-        targetModel.thinkingLevelMap?.off !== null,
-      );
-      const delegatedThinking: ThinkingLevel =
-        targetModel.reasoning && clamped !== 'off' ? clamped : 'off';
-      return { effectiveThinking, delegatedThinking };
+        delegatedThinking: clampModelThinking(
+          tier,
+          effectiveThinking,
+          targetModel,
+        ),
+      };
     };
 
     const now = Date.now();
@@ -1290,6 +1327,19 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
             now,
           )
         : undefined;
+    const lastWarmDelegatedThinking =
+      warmCache && previousDecision
+        ? clampModelThinking(
+            previousDecision.tier,
+            request.previous &&
+              request.previous.model.provider === warmCache.model.provider &&
+              request.previous.model.id === warmCache.model.id &&
+              request.previous.thinkingLevel
+              ? request.previous.thinkingLevel
+              : previousDecision.thinking,
+            warmCache.model,
+          )
+        : undefined;
     const newInputTokens = turnUserMessage
       ? estimateMessagesTokens([turnUserMessage])
       : 0;
@@ -1342,21 +1392,25 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
           targetTier: RouterTier,
         ): boolean => {
           const tierCfg = profile[targetTier];
-          if (!tierCfg || !warmCache || !previousDecision) return false;
-          if (tierCfg.model !== warmCache.modelRef) return true;
-          const nextTierThinking =
-            actions.getThinkingOverride(profileName, targetTier) ??
-            tierCfg.thinking ??
-            targetTier;
-          if (nextTierThinking === previousDecision.thinking) return false;
-          if (!supportsCacheSafeEffortChange(warmCache.model, registry)) {
-            return true;
+          if (
+            !tierCfg ||
+            !warmCache ||
+            !previousDecision ||
+            lastWarmDelegatedThinking === undefined
+          ) {
+            return false;
           }
-          return (
-            warmCache.model.api === 'anthropic-messages' &&
-            warmCache.model.thinkingLevelMap?.off !== null &&
-            (previousDecision.thinking === 'off') !==
-              (nextTierThinking === 'off')
+          if (tierCfg.model !== warmCache.modelRef) return true;
+          const nextDelegated = resolveDelegatedThinking(
+            targetTier,
+            tierCfg.thinking ?? targetTier,
+            warmCache.model,
+          ).delegatedThinking;
+          return doesEffortChangeLoseWarmCache(
+            warmCache.model,
+            registry,
+            lastWarmDelegatedThinking,
+            nextDelegated,
           );
         };
         const downgradeRisksCacheLoss =
@@ -1560,16 +1614,39 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
       const { resolved: proposed } =
         findFirstAvailableModel(proposedCandidates);
       if (proposed) {
-        const costEval = evaluateWarmCacheSwitchCost(
-          warmCache,
-          proposed.model,
-          newInputTokens,
-        );
-        if (costEval.shouldStay) {
-          const cachedLabel =
-            warmCache.prefixTokens >= 1000
-              ? `${Math.round(warmCache.prefixTokens / 1000)}k`
-              : `${warmCache.prefixTokens}`;
+        const warmLastDelegated =
+          lastWarmDelegatedThinking ??
+          clampModelThinking(
+            previousDecision.tier,
+            previousDecision.thinking,
+            warmCache.model,
+          );
+        if (
+          proposed.model.provider === warmCache.model.provider &&
+          proposed.model.id === warmCache.model.id
+        ) {
+          // Same physical model (shared-model profile or cross-tier fallback affinity):
+          // keep the newly routed tier, but avoid crossing into 'off' on in-band effort
+          // APIs (anthropic-messages / openai-responses) where 'off' drops effort markers
+          // or configuration_update items and invalidates the warm prefix.
+          if (
+            actions.getThinkingOverride(profileName, decision.tier) ===
+              undefined &&
+            supportsCacheSafeEffortChange(warmCache.model, registry) &&
+            cannotCrossOffInBand(warmCache.model) &&
+            warmLastDelegated !== 'off' &&
+            decision.thinking === 'off'
+          ) {
+            decision = {
+              ...decision,
+              thinking: clampModelThinking(
+                decision.tier,
+                'low',
+                warmCache.model,
+              ),
+            };
+          }
+        } else {
           const basePreviousThinking =
             profile[previousDecision.tier]?.thinking ?? previousDecision.tier;
           const desiredDowngradeThinking =
@@ -1586,27 +1663,53 @@ const routeVirtualModelRequest = async <TContext = ExtensionContext>(
               previousDecision.tier,
               basePreviousThinking,
               previousDecision.thinking,
+              warmLastDelegated,
               desiredDowngradeThinking,
               profile,
               registry,
             );
-          const dialedThinkingNote =
-            explicitKeptThinking === undefined &&
-            nextThinking !== basePreviousThinking
-              ? `; dialed thinking to ${nextThinking}`
-              : '';
-          decision = {
-            ...previousDecision,
-            thinking: nextThinking,
-            isClassifier: undefined,
-            isRuleMatched: undefined,
-            isBudgetForced: undefined,
-            timestamp: now,
-            reasoning:
-              `Kept warm ${warmCache.modelRef} (${cachedLabel} cached; ` +
-              `est. stay $${costEval.stayCost.toFixed(4)} vs switch to ${proposed.modelRef} $${costEval.switchCost.toFixed(4)}${dialedThinkingNote}). ` +
-              `(Original: ${unwrapOriginalReasoning(decision.reasoning)})`,
-          };
+          const stayDelegatedThinking = clampModelThinking(
+            previousDecision.tier,
+            nextThinking,
+            warmCache.model,
+          );
+          const stayKeepsWarmCache = !doesEffortChangeLoseWarmCache(
+            warmCache.model,
+            registry,
+            warmLastDelegated,
+            stayDelegatedThinking,
+          );
+          const costEval = stayKeepsWarmCache
+            ? evaluateWarmCacheSwitchCost(
+                warmCache,
+                proposed.model,
+                newInputTokens,
+              )
+            : { shouldStay: false, stayCost: 0, switchCost: 0 };
+          if (costEval.shouldStay) {
+            const cachedLabel =
+              warmCache.prefixTokens >= 1000
+                ? `${Math.round(warmCache.prefixTokens / 1000)}k`
+                : `${warmCache.prefixTokens}`;
+            const dialedThinkingNote =
+              explicitKeptThinking === undefined &&
+              supportsCacheSafeEffortChange(warmCache.model, registry) &&
+              nextThinking !== basePreviousThinking
+                ? `; dialed thinking to ${nextThinking}`
+                : '';
+            decision = {
+              ...previousDecision,
+              thinking: nextThinking,
+              isClassifier: undefined,
+              isRuleMatched: undefined,
+              isBudgetForced: undefined,
+              timestamp: now,
+              reasoning:
+                `Kept warm ${warmCache.modelRef} (${cachedLabel} cached; ` +
+                `est. stay $${costEval.stayCost.toFixed(4)} vs switch to ${proposed.modelRef} $${costEval.switchCost.toFixed(4)}${dialedThinkingNote}). ` +
+                `(Original: ${unwrapOriginalReasoning(decision.reasoning)})`,
+            };
+          }
         }
       }
     }

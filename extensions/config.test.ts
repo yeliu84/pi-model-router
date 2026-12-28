@@ -925,5 +925,41 @@ describe('config.ts', () => {
         true,
       );
     });
+
+    it('should deduplicate repeated thinkingLevels in model definitions and tier configs', () => {
+      const { config, warnings } = normalizeConfig({
+        models: {
+          astra: {
+            model: 'openai/gpt-6.3-astra',
+            thinkingLevels: ['high', 'high', 'medium', 'low', 'medium'],
+          },
+        },
+        profiles: {
+          auto: {
+            high: { model: 'astra', thinking: 'high' },
+            medium: {
+              model: 'openai/gpt-6.2-sol',
+              thinking: 'medium',
+              thinkingLevels: ['medium', 'low', 'medium'],
+            },
+          },
+        },
+      });
+      expect(warnings).toEqual([]);
+      expect(config.models?.astra?.thinkingLevels).toEqual([
+        'high',
+        'medium',
+        'low',
+      ]);
+      expect(config.profiles.auto?.high?.resolvedThinkingLevels).toEqual([
+        'high',
+        'medium',
+        'low',
+      ]);
+      expect(config.profiles.auto?.medium?.resolvedThinkingLevels).toEqual([
+        'medium',
+        'low',
+      ]);
+    });
   });
 });

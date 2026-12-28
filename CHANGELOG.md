@@ -2,6 +2,22 @@
 
 All notable changes to `@yeliu84/pi-model-router` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Cache-safe warm-cache effort dial-down: when the warm-cache cost guard keeps an active physical model whose API encodes mid-conversation effort updates in-band (`supportsMidConvoEffort` on Anthropic Messages, OpenAI Codex Responses, and non-OAuth OpenAI Responses), dials thinking effort down in-place toward the requested tier's level while skipping warm-cache classifier hysteresis on shared-model profiles where downgrading preserves the cached prefix.
+- Automatic one-tier failure escalation (`low → medium`, `medium → high`) in local heuristics and native/chat classifier prompts after unresolved lower-tier tool errors or unambiguous user failure feedback, plus compact role-labeled classifier trajectory history (`formatClassifierHistory`) and `cacheRetention: "none"` on one-shot chat-LLM classifier requests.
+
+### Changed
+
+- Updated peer-tested Pi packages to `1.12.0` (including compatibility with Claude Opus 5.6 and Claude Sonnet 5.6 across Radius, Amazon Bedrock, GitHub Copilot, Cloudflare AI Gateway, and OpenRouter batch, plus OpenRouter's vision-capable `subquadratic/subq-snap-1.3` System One classifier) and `oxfmt` to `^0.85.0`.
+- Bounded `formatClassifierHistory` snippet extraction to `O(snippet)` incremental whitespace scanning so large tool results or pasted logs avoid full-message string allocations during classification, and deduplicated repeated entries in configured `thinkingLevels` arrays.
+
+### Fixed
+
+- Preserved prompt caches across the `'off'` thinking boundary on `openai-responses` models that permit `'off'` (matching `anthropic-messages`, since `openai-responses` omits `configuration_update` items when `thinkingLevel` is `'off'`, while still allowing in-band `'off'` on `openai-codex-responses`), floored default `'off'` thinking to `'low'` on warm shared-model downgrades for in-band effort APIs, respected `thinkingLevelMap.off === null` and explicit cache-breaking thinking overrides during warm-cache holds, stopped `hasUnresolvedPriorToolError` at synthetic compaction / `branch_summary` boundaries, and guarded `estimateMessagesTokens` against `toolCall` blocks with `undefined` arguments.
+
 ## [0.6.1] - 2026-12-23
 
 ### Added

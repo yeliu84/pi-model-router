@@ -3213,5 +3213,375 @@ describe('provider.ts (virtual models)', () => {
       expect(fallbackRetry.model.id).toBe('gpt-6.3-astra');
       expect(mockState.lastDecision?.isFallback).toBe(true);
     });
+
+    it('should protect the off thinking cache boundary on openai-responses while allowing off on openai-codex-responses and handling off=null & explicit overrides', async () => {
+      const openaiLuna = createPricedModel(
+        'openai',
+        'gpt-6-luna',
+        { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 },
+        {
+          api: 'openai-responses',
+          thinkingLevelMap: {
+            off: 'none',
+            minimal: null,
+            low: 'low',
+            medium: 'medium',
+            high: 'high',
+            xhigh: 'xhigh',
+            max: 'max',
+          },
+          compat: { supportsMidConvoEffort: true },
+        },
+      );
+      const codexLuna = createPricedModel(
+        'openai-codex',
+        'gpt-6-luna',
+        { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 },
+        {
+          api: 'openai-codex-responses',
+          thinkingLevelMap: {
+            off: 'none',
+            minimal: null,
+            low: 'low',
+            medium: 'medium',
+            high: 'high',
+            xhigh: 'xhigh',
+            max: 'max',
+          },
+          compat: { supportsMidConvoEffort: true },
+        },
+      );
+      const claudeOpus56 = createPricedModel(
+        'anthropic',
+        'claude-opus-5-6',
+        { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+        {
+          api: 'anthropic-messages',
+          promptCache: { short: 300, long: 3600 },
+          thinkingLevelMap: {
+            off: null,
+            minimal: null,
+            low: 'low',
+            medium: 'medium',
+            high: 'high',
+            xhigh: 'xhigh',
+            max: 'max',
+          },
+          compat: {
+            forceAdaptiveThinking: true,
+            supportsMidConvoEffort: true,
+          },
+        },
+      );
+      const claudeOpus55 = createPricedModel(
+        'anthropic',
+        'claude-opus-5-5',
+        { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+        {
+          api: 'anthropic-messages',
+          promptCache: { short: 300, long: 3600 },
+          compat: {
+            forceAdaptiveThinking: true,
+            supportsMidConvoEffort: true,
+          },
+        },
+      );
+      const cheapAlt = createPricedModel(
+        'anthropic',
+        'claude-haiku-4-5',
+        { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 },
+        {
+          api: 'anthropic-messages',
+          promptCache: { short: 300, long: 3600 },
+        },
+      );
+
+      const classifyFn = vi.fn();
+      const nativeJev: ClassifierModel<'typesafe-system-one'> = {
+        type: 'classifier',
+        id: 'jev-latest',
+        name: 'Jev',
+        api: 'typesafe-system-one',
+        provider: 'typesafe',
+        baseUrl: 'https://api.typesafe.ai',
+        input: ['text'],
+        contextWindow: 32_000,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      };
+
+      const catalog: Record<string, Model<Api>> = {
+        'openai/gpt-6-luna': openaiLuna,
+        'openai-codex/gpt-6-luna': codexLuna,
+        'anthropic/claude-opus-5-6': claudeOpus56,
+        'anthropic/claude-opus-5-5': claudeOpus55,
+        'anthropic/claude-haiku-4-5': cheapAlt,
+      };
+      mockState.currentModelRegistry = {
+        find: (p, id) => catalog[`${p}/${id}`],
+        isUsingOAuth: () => false,
+        findOfType: <TType extends ModelType>(
+          type: TType,
+        ): ModelTypeMap[TType] | undefined =>
+          type === 'classifier'
+            ? (nativeJev as ModelTypeMap[TType])
+            : undefined,
+        classify: classifyFn,
+      };
+      mockState.lastExtensionContext = {
+        modelRegistry: mockState.currentModelRegistry,
+      };
+
+      // 1. Cross-model warm hold on openai-responses floors desired 'off' to 'low' so
+      //    configuration_update items remain in-band, whereas openai-codex-responses allows 'off'.
+      mockState.currentConfig = normalizeConfig({
+        profiles: {
+          balanced: {
+            high: { model: 'openai/gpt-6-luna', thinking: 'high' },
+            low: { model: 'anthropic/claude-haiku-4-5', thinking: 'off' },
+          },
+        },
+      }).config;
+      const vm = registerBalancedVm();
+      const warmOpenaiReply = createRichAssistantMsg(
+        'openai',
+        'gpt-6-luna',
+        { cacheRead: 100_000, output: 800 },
+        Date.now() - 20_000,
+      );
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'openai',
+        targetModelId: 'gpt-6-luna',
+        targetLabel: 'openai/gpt-6-luna',
+        reasoning: 'Initial planning',
+        thinking: 'high',
+        timestamp: Date.now() - 20_000,
+      };
+      const openaiHoldRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the system'),
+            warmOpenaiReply,
+            createUserMsg('summarize what we decided'),
+          ],
+        }),
+        mockState.lastExtensionContext,
+      );
+      expect(openaiHoldRoute.model.provider).toBe('openai');
+      expect(openaiHoldRoute.thinkingLevel).toBe('low');
+
+      mockState.currentConfig = normalizeConfig({
+        profiles: {
+          balanced: {
+            high: { model: 'openai-codex/gpt-6-luna', thinking: 'high' },
+            low: { model: 'anthropic/claude-haiku-4-5', thinking: 'off' },
+          },
+        },
+      }).config;
+      const warmCodexReply = createRichAssistantMsg(
+        'openai-codex',
+        'gpt-6-luna',
+        { cacheRead: 100_000, output: 800 },
+        Date.now() - 20_000,
+      );
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'openai-codex',
+        targetModelId: 'gpt-6-luna',
+        targetLabel: 'openai-codex/gpt-6-luna',
+        reasoning: 'Initial planning',
+        thinking: 'high',
+        timestamp: Date.now() - 20_000,
+      };
+      const codexHoldRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the system'),
+            warmCodexReply,
+            createUserMsg('summarize what we decided'),
+          ],
+        }),
+        mockState.lastExtensionContext,
+      );
+      expect(codexHoldRoute.model.provider).toBe('openai-codex');
+      expect(codexHoldRoute.thinkingLevel).toBe('off');
+
+      // 2. Shared-model openai-responses profile with low: 'off' preserves warmCacheTokens hysteresis
+      //    AND floors direct low-tier downgrades from 'off' to 'low' while the cache is warm
+      mockState.currentConfig = normalizeConfig({
+        classifierModel: 'typesafe/jev-latest',
+        profiles: {
+          balanced: {
+            high: { model: 'openai/gpt-6-luna', thinking: 'high' },
+            medium: { model: 'openai/gpt-6-luna', thinking: 'medium' },
+            low: { model: 'openai/gpt-6-luna', thinking: 'off' },
+          },
+        },
+      }).config;
+      classifyFn.mockResolvedValueOnce({
+        api: 'typesafe-system-one',
+        provider: 'typesafe',
+        model: 'jev-latest',
+        stopReason: 'stop',
+        timestamp: Date.now(),
+        answers: {
+          tier: {
+            type: 'choice',
+            choice: 'medium',
+            probabilities: { high: 0.38, medium: 0.52, low: 0.1 },
+            confidence: 0.45,
+          },
+        },
+      } satisfies ClassifierResult);
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'openai',
+        targetModelId: 'gpt-6-luna',
+        targetLabel: 'openai/gpt-6-luna',
+        reasoning: 'Initial planning',
+        thinking: 'high',
+        timestamp: Date.now() - 20_000,
+      };
+      const openaiHysteresisRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the system'),
+            warmOpenaiReply,
+            createUserMsg('now implement step 1'),
+          ],
+        }),
+        mockState.lastExtensionContext,
+      );
+      expect(mockState.lastDecision?.tier).toBe('high');
+      expect(openaiHysteresisRoute.thinkingLevel).toBe('high');
+
+      // High-confidence low decision on shared openai/gpt-6-luna keeps tier 'low' but floors thinking to 'low'
+      classifyFn.mockResolvedValueOnce({
+        api: 'typesafe-system-one',
+        provider: 'typesafe',
+        model: 'jev-latest',
+        stopReason: 'stop',
+        timestamp: Date.now(),
+        answers: {
+          tier: {
+            type: 'choice',
+            choice: 'low',
+            probabilities: { high: 0.05, medium: 0.1, low: 0.85 },
+            confidence: 0.85,
+          },
+        },
+      } satisfies ClassifierResult);
+      const openaiSharedLowRoute = await vm.route(
+        buildRequest({
+          messages: [
+            createUserMsg('design the system'),
+            warmOpenaiReply,
+            createUserMsg('summarize what we decided'),
+          ],
+        }),
+        mockState.lastExtensionContext,
+      );
+      expect(mockState.lastDecision?.tier).toBe('low');
+      expect(openaiSharedLowRoute.thinkingLevel).toBe('low');
+
+      // 3. Claude 5.6 (thinkingLevelMap.off === null): a prior decision with thinking 'off'
+      //    actually executed at 'low', so warm-cache holds still dial down cleanly to 'medium'
+      mockState.currentConfig = normalizeConfig({
+        profiles: {
+          balanced: {
+            high: { model: 'anthropic/claude-opus-5-6', thinking: 'xhigh' },
+            medium: { model: 'anthropic/claude-haiku-4-5', thinking: 'medium' },
+          },
+        },
+      }).config;
+      const warmOpus56Reply = createRichAssistantMsg(
+        'anthropic',
+        'claude-opus-5-6',
+        { cacheRead: 100_000, output: 800 },
+        Date.now() - 20_000,
+      );
+      // Include a toolCall with undefined arguments to verify token estimation safety
+      warmOpus56Reply.content.push({
+        type: 'toolCall',
+        id: 'tc-undef',
+        name: 'noop',
+        arguments: undefined as unknown as never,
+      });
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'anthropic',
+        targetModelId: 'claude-opus-5-6',
+        targetLabel: 'anthropic/claude-opus-5-6',
+        reasoning: 'Initial planning with cleared off override',
+        thinking: 'off',
+        timestamp: Date.now() - 20_000,
+      };
+      const opus56HoldRoute = await vm.route(
+        buildRequest({
+          previous: { model: claudeOpus56, thinkingLevel: 'low' },
+          messages: [
+            createUserMsg('design the system'),
+            warmOpus56Reply,
+            createUserMsg('implement the changes'),
+          ],
+        }),
+        mockState.lastExtensionContext,
+      );
+      expect(opus56HoldRoute.model.id).toBe('claude-opus-5-6');
+      expect(opus56HoldRoute.thinkingLevel).toBe('medium');
+
+      // 4. Explicit '/router thinking off' override on warm claude-opus-5-5 invalidates its cache
+      //    anyway, so the warm-cache guard must not block switching to cheaper claude-haiku-4-5
+      mockState.currentConfig = normalizeConfig({
+        profiles: {
+          balanced: {
+            high: { model: 'anthropic/claude-opus-5-5', thinking: 'high' },
+            low: { model: 'anthropic/claude-haiku-4-5', thinking: 'off' },
+          },
+        },
+      }).config;
+      mockState.thinkingByProfile.balanced = { high: 'off', low: 'off' };
+      vi.mocked(mockActions.getThinkingOverride).mockImplementation(
+        (p, t) => mockState.thinkingByProfile[p]?.[t],
+      );
+      const warmOpus55Reply = createRichAssistantMsg(
+        'anthropic',
+        'claude-opus-5-5',
+        { cacheRead: 100_000, output: 800 },
+        Date.now() - 20_000,
+      );
+      mockState.lastDecision = {
+        profile: 'balanced',
+        tier: 'high',
+        phase: 'planning',
+        targetProvider: 'anthropic',
+        targetModelId: 'claude-opus-5-5',
+        targetLabel: 'anthropic/claude-opus-5-5',
+        reasoning: 'Initial planning',
+        thinking: 'high',
+        timestamp: Date.now() - 20_000,
+      };
+      const explicitOffOverrideRoute = await vm.route(
+        buildRequest({
+          previous: { model: claudeOpus55, thinkingLevel: 'high' },
+          messages: [
+            createUserMsg('design the system'),
+            warmOpus55Reply,
+            createUserMsg('summarize what we decided'),
+          ],
+        }),
+        mockState.lastExtensionContext,
+      );
+      expect(explicitOffOverrideRoute.model.id).toBe('claude-haiku-4-5');
+      delete mockState.thinkingByProfile.balanced;
+    });
   });
 });

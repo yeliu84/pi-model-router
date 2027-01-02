@@ -11,7 +11,7 @@
     "model-router.schema.json",
     "README.md"
   ],
-  "description": "Smart per-turn model router for Pi that optimizes your AI budget and usage limits by dynamically switching LLM tiers based on task complexity, budget, and phase awareness.",
+  "description": "Spend less, hit fewer rate limits, keep frontier quality. Auto-routes every Pi turn to the right model tier with cache-smart switching and fallbacks.",
   "keywords": [
     "pi-package",
     "pi",

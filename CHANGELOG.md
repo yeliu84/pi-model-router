@@ -2,6 +2,10 @@
 
 All notable changes to `@yeliu84/pi-model-router` are documented in this file.
 
+## [0.6.3] - 2027-01-02
+
+- update readme
+
 ## [0.6.2] - 2026-12-28
 
 ### Added
